@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
@@ -121,7 +120,6 @@ import com.example.ui.theme.BrandGold
 import com.example.ui.theme.DeepNavy
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.MyApplicationTheme
-import com.example.ui.theme.SuccessGreen
 import com.example.ui.viewmodel.AuthStage
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MszUiState
@@ -319,32 +317,13 @@ private fun AuthenticatedAppContent(
                   modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)),
                 )
               }
-              Column {
-                Text(
-                  text = uiState.settings.appName,
-                  fontSize = 16.sp,
-                  fontWeight = FontWeight.ExtraBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                  Box(
-                    modifier =
-                      Modifier.size(7.dp)
-                        .clip(CircleShape)
-                        .background(SuccessGreen),
-                  )
-                  Text(
-                    text = "${uiState.liveActiveCount} Online",
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = SuccessGreen,
-                  )
-                }
-              }
+              Text(
+                text = uiState.settings.appName,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
             }
           },
           actions = {
