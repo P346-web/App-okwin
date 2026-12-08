@@ -46,6 +46,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -72,6 +76,15 @@ fun AuthScreen(
   var regPassword by remember { mutableStateOf("") }
   var regRefCode by remember { mutableStateOf("") }
   var showPassword by remember { mutableStateOf(false) }
+
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
 
   Box(
     modifier =
@@ -159,7 +172,10 @@ fun AuthScreen(
           )
           Spacer(modifier = Modifier.height(20.dp))
           Button(
-            onClick = { onLogin(loginEmail, loginPassword) },
+            onClick = {
+              clearInputOverlays()
+              onLogin(loginEmail, loginPassword)
+            },
             enabled = !isBusy,
             shape = RoundedCornerShape(12.dp),
             colors =
@@ -181,7 +197,11 @@ fun AuthScreen(
           }
           Spacer(modifier = Modifier.height(18.dp))
           Row(
-            modifier = Modifier.clickable { isSignUpMode = true }.padding(8.dp),
+            modifier =
+              Modifier.clickable {
+                clearInputOverlays()
+                isSignUpMode = true
+              }.padding(8.dp),
             horizontalArrangement = Arrangement.Center,
           ) {
             Text(
@@ -251,7 +271,10 @@ fun AuthScreen(
           )
           Spacer(modifier = Modifier.height(20.dp))
           Button(
-            onClick = { onRegister(regFfName, regEmail, regPassword, regRefCode) },
+            onClick = {
+              clearInputOverlays()
+              onRegister(regFfName, regEmail, regPassword, regRefCode)
+            },
             enabled = !isBusy,
             shape = RoundedCornerShape(12.dp),
             colors =
@@ -273,7 +296,11 @@ fun AuthScreen(
           }
           Spacer(modifier = Modifier.height(18.dp))
           Row(
-            modifier = Modifier.clickable { isSignUpMode = false }.padding(8.dp),
+            modifier =
+              Modifier.clickable {
+                clearInputOverlays()
+                isSignUpMode = false
+              }.padding(8.dp),
             horizontalArrangement = Arrangement.Center,
           ) {
             Text(

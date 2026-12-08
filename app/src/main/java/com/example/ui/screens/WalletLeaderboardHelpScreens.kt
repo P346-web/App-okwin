@@ -40,12 +40,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,19 +75,27 @@ import com.example.ui.components.openExternalUrl
 import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.SuccessGreen
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WalletScreen(
   user: UserProfile?,
   transactions: List<TransactionItem>,
   isLoading: Boolean,
+  isRefreshing: Boolean = false,
+  onRefresh: () -> Unit = {},
   onOpenDeposit: () -> Unit,
   onOpenWithdraw: () -> Unit,
 ) {
   val wallets = user?.wallets
-  LazyColumn(
+  PullToRefreshBox(
+    isRefreshing = isRefreshing,
+    onRefresh = onRefresh,
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(bottom = 110.dp, top = 12.dp),
   ) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(bottom = 110.dp, top = 12.dp),
+    ) {
     item {
       Card(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -190,6 +200,7 @@ fun WalletScreen(
       }
     }
   }
+  }
 }
 
 @Composable
@@ -292,15 +303,23 @@ private fun TransactionRowCard(tx: TransactionItem) {
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LeaderboardScreen(
   entries: List<LeaderboardEntry>,
   isLoading: Boolean,
+  isRefreshing: Boolean = false,
+  onRefresh: () -> Unit = {},
 ) {
-  LazyColumn(
+  PullToRefreshBox(
+    isRefreshing = isRefreshing,
+    onRefresh = onRefresh,
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(bottom = 110.dp, top = 8.dp),
   ) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(bottom = 110.dp, top = 8.dp),
+    ) {
     item {
       SectionHeader(icon = Icons.Filled.EmojiEvents, title = "Top Players")
     }
@@ -409,6 +428,7 @@ fun LeaderboardScreen(
         }
       }
     }
+  }
   }
 }
 

@@ -29,6 +29,13 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+
+data class StorePurchaseResult(
+  val itemName: String,
+  val updatedUser: UserProfile,
+)
 
 class TournamentRepository(
   private val rest: FirestoreRestClient,
@@ -174,15 +181,23 @@ class TournamentRepository(
     }
   }
 
-  suspend fun fetchAppConfig(): Triple<AppSettings, SocialLinks, Int> {
+  suspend fun fetchAppConfig(): Triple<AppSettings, SocialLinks, Int> = coroutineScope {
     val token = ensureFreshSession()?.idToken
-    val themeDoc = runCatching { rest.getDocument("settings/theme", token) }.getOrNull()
-    val genDoc = runCatching { rest.getDocument("settings/general", token) }.getOrNull()
-    val widDoc = runCatching { rest.getDocument("settings/withdrawLimits", token) }.getOrNull()
-    val socDoc = runCatching { rest.getDocument("settings/socials", token) }.getOrNull()
-    val refDoc = runCatching { rest.getDocument("settings/referral", token) }.getOrNull()
-    val priceDoc = runCatching { rest.getDocument("settings/pricing", token) }.getOrNull()
-    val liveDoc = runCatching { rest.getDocument("settings/liveStats", token) }.getOrNull()
+    val themeDeferred = async { runCatching { rest.getDocument("settings/theme", token) }.getOrNull() }
+    val genDeferred = async { runCatching { rest.getDocument("settings/general", token) }.getOrNull() }
+    val widDeferred = async { runCatching { rest.getDocument("settings/withdrawLimits", token) }.getOrNull() }
+    val socDeferred = async { runCatching { rest.getDocument("settings/socials", token) }.getOrNull() }
+    val refDeferred = async { runCatching { rest.getDocument("settings/referral", token) }.getOrNull() }
+    val priceDeferred = async { runCatching { rest.getDocument("settings/pricing", token) }.getOrNull() }
+    val liveDeferred = async { runCatching { rest.getDocument("settings/liveStats", token) }.getOrNull() }
+
+    val themeDoc = themeDeferred.await()
+    val genDoc = genDeferred.await()
+    val widDoc = widDeferred.await()
+    val socDoc = socDeferred.await()
+    val refDoc = refDeferred.await()
+    val priceDoc = priceDeferred.await()
+    val liveDoc = liveDeferred.await()
 
     val themePreset =
       when (themeDoc?.data?.str("activeTheme")?.lowercase(Locale.US)) {
@@ -194,11 +209,11 @@ class TournamentRepository(
 
     val pricing =
       PricingConfig(
-        vipWeekly = priceDoc?.data?.int("vipWeekly", 49) ?: 49,
-        vipMonthly = priceDoc?.data?.int("vipMonthly", 149) ?: 149,
-        itemCrown = priceDoc?.data?.int("itemCrown", 20) ?: 20,
-        itemTick = priceDoc?.data?.int("itemTick", 20) ?: 20,
-        itemAvatar = priceDoc?.data?.int("itemAvatar", 15) ?: 15,
+        vipWeekly = priceDoc?.data?.int("vipWeekly", 49)?.takeIf { it > 0 } ?: 49,
+        vipMonthly = priceDoc?.data?.int("vipMonthly", 149)?.takeIf { it > 0 } ?: 149,
+        itemCrown = priceDoc?.data?.int("itemCrown", 20)?.takeIf { it > 0 } ?: 20,
+        itemTick = priceDoc?.data?.int("itemTick", 20)?.takeIf { it > 0 } ?: 20,
+        itemAvatar = priceDoc?.data?.int("itemAvatar", 15)?.takeIf { it > 0 } ?: 15,
       )
 
     val settings =
@@ -230,7 +245,7 @@ class TournamentRepository(
       )
 
     val liveCount = liveDoc?.data?.int("activeCount", 0) ?: 0
-    return Triple(settings, socials, liveCount)
+    Triple(settings, socials, liveCount)
   }
 
   suspend fun fetchAppStatus(): AppStatusConfig {
@@ -269,25 +284,26 @@ class TournamentRepository(
     return profile
   }
 
-  suspend fun fetchHomeData(): Triple<List<BannerItem>, List<GameCategory>, List<Tournament>> {
-    val token = requireSession().idToken
-    val banners =
-      runCatching { rest.listCollection("admin_banners", token) }
-        .getOrDefault(emptyList())
-        .map { BannerItem(id = it.id, url = it.data.str("url"), link = it.data.str("link")) }
-
-    val games =
-      runCatching { rest.listCollection("admin_games", token) }
-        .getOrDefault(emptyList())
-        .map { GameCategory(id = it.id, name = it.data.str("name"), url = it.data.str("url")) }
-
-    val tournaments =
-      runCatching { rest.listCollection("tournaments", token) }
-        .getOrDefault(emptyList())
-        .map { parseTournament(it) }
-
-    return Triple(banners, games, tournaments)
-  }
+  suspend fun fetchHomeData(): Triple<List<BannerItem>, List<GameCategory>, List<Tournament>> =
+    coroutineScope {
+      val token = requireSession().idToken
+      val bannersDeferred = async {
+        runCatching { rest.listCollection("admin_banners", token) }
+          .getOrDefault(emptyList())
+          .map { BannerItem(id = it.id, url = it.data.str("url"), link = it.data.str("link")) }
+      }
+      val gamesDeferred = async {
+        runCatching { rest.listCollection("admin_games", token) }
+          .getOrDefault(emptyList())
+          .map { GameCategory(id = it.id, name = it.data.str("name"), url = it.data.str("url")) }
+      }
+      val tournamentsDeferred = async {
+        runCatching { rest.listCollection("tournaments", token) }
+          .getOrDefault(emptyList())
+          .map { parseTournament(it) }
+      }
+      Triple(bannersDeferred.await(), gamesDeferred.await(), tournamentsDeferred.await())
+    }
 
   suspend fun joinTournament(
     tournament: Tournament,
@@ -445,24 +461,33 @@ class TournamentRepository(
     )
   }
 
-  suspend fun fetchTransactions(referralBonus: Int): List<TransactionItem> {
+  suspend fun fetchTransactions(referralBonus: Int): List<TransactionItem> = coroutineScope {
     val session = requireSession()
-    val txDocs =
+    val txDeferred = async {
       runCatching {
         rest.runQuery("transactions", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
       }.getOrDefault(emptyList())
-    val depDocs =
+    }
+    val depDeferred = async {
       runCatching {
         rest.runQuery("deposits", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
       }.getOrDefault(emptyList())
-    val widDocs =
+    }
+    val widDeferred = async {
       runCatching {
         rest.runQuery("withdrawals", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
       }.getOrDefault(emptyList())
-    val refDocs =
+    }
+    val refDeferred = async {
       runCatching {
         rest.runQuery("referrals", whereField = "referrerUid", whereValue = session.uid, idToken = session.idToken)
       }.getOrDefault(emptyList())
+    }
+
+    val txDocs = txDeferred.await()
+    val depDocs = depDeferred.await()
+    val widDocs = widDeferred.await()
+    val refDocs = refDeferred.await()
 
     val items = mutableListOf<TransactionItem>()
     val plusTypes =
@@ -553,7 +578,7 @@ class TournamentRepository(
       }
     }
 
-    return items.sortedByDescending { it.timestampMillis }
+    items.sortedByDescending { it.timestampMillis }
   }
 
   suspend fun submitDeposit(amount: Int, utr: String, screenshotUri: Uri?, userEmail: String) {
@@ -673,10 +698,23 @@ class TournamentRepository(
     return amount
   }
 
-  suspend fun buyStoreItem(itemKey: String, user: UserProfile, pricing: PricingConfig): String {
+  suspend fun buyStoreItem(
+    itemKey: String,
+    user: UserProfile,
+    pricing: PricingConfig,
+  ): StorePurchaseResult {
     val session = requireSession()
-    if (itemKey != "vip_weekly" && itemKey != "vip_monthly" && ownsItem(user, itemKey)) {
+    val freshUser =
+      runCatching { rest.getDocument("users/${session.uid}", session.idToken) }
+        .getOrNull()
+        ?.let { parseUserProfile(it) }
+        ?: user
+
+    if (itemKey != "vip_weekly" && itemKey != "vip_monthly" && ownsItem(freshUser, itemKey)) {
       throw IllegalStateException("You already own this item!")
+    }
+    if ((itemKey == "vip_weekly" || itemKey == "vip_monthly") && isVipActive(freshUser)) {
+      throw IllegalStateException("VIP is already active!")
     }
 
     val (price, name, isVip) =
@@ -689,9 +727,9 @@ class TournamentRepository(
         else -> throw IllegalArgumentException("Unknown item")
       }
 
-    var newDep = user.wallets.deposit
-    var newWin = user.wallets.winning
-    var newBonus = user.wallets.bonus
+    var newDep = freshUser.wallets.deposit
+    var newWin = freshUser.wallets.winning
+    var newBonus = freshUser.wallets.bonus
     var rem = price.toDouble()
 
     val patchFields = mutableMapOf<String, Any?>()
@@ -750,28 +788,32 @@ class TournamentRepository(
 
       val cal = Calendar.getInstance().apply { add(Calendar.MONTH, 1) }
       val expiryIso = FirestoreRestClient.formatIsoUtc(cal.timeInMillis)
-      val updatedItems = (user.purchasedItems + itemKey).distinct()
-      val updatedExpiries = user.purchasedItemExpiries + (itemKey to expiryIso)
+      val updatedItems = (freshUser.purchasedItems + itemKey).distinct()
+      val updatedExpiries = freshUser.purchasedItemExpiries + (itemKey to expiryIso)
       patchFields["purchasedItems"] = updatedItems
       patchFields["purchasedItemExpiries"] = updatedExpiries
       mask.add("purchasedItems")
       mask.add("purchasedItemExpiries")
     }
 
-    rest.patchDocument("users/${session.uid}", patchFields, mask, session.idToken)
-    rest.createDocument(
-      "transactions",
-      mapOf(
-        "userId" to session.uid,
-        "type" to "Store Purchase",
-        "desc" to "Purchased $name",
-        "amount" to price.toDouble(),
-        "status" to "Success",
-        "date" to FirestoreRestClient.nowTimestamp(),
-      ),
-      idToken = session.idToken,
-    )
-    return name
+    val patchedDoc = rest.patchDocument("users/${session.uid}", patchFields, mask, session.idToken)
+    val updatedUser = parseUserProfile(patchedDoc)
+
+    runCatching {
+      rest.createDocument(
+        "transactions",
+        mapOf(
+          "userId" to session.uid,
+          "type" to "Store Purchase",
+          "desc" to "Purchased $name",
+          "amount" to price.toDouble(),
+          "status" to "Success",
+          "date" to FirestoreRestClient.nowTimestamp(),
+        ),
+        idToken = session.idToken,
+      )
+    }
+    return StorePurchaseResult(itemName = name, updatedUser = updatedUser)
   }
 
   suspend fun updateName(newName: String) {
@@ -1589,7 +1631,7 @@ private fun anyToIsoString(value: Any?): String =
 private fun Map<String, Any?>.str(key: String): String = (this[key] as? String) ?: ""
 
 private fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
-  (this[key] as? Number)?.toInt() ?: (this[key] as? String)?.toIntOrNull() ?: default
+  (this[key] as? Number)?.toInt() ?: (this[key] as? String)?.toDoubleOrNull()?.toInt() ?: default
 
 private fun Map<String, Any?>.dbl(key: String, default: Double = 0.0): Double =
   (this[key] as? Number)?.toDouble() ?: (this[key] as? String)?.toDoubleOrNull() ?: default

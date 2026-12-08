@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Paragliding
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.AlertDialog
@@ -65,6 +66,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -104,6 +109,19 @@ fun DepositBottomSheet(
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
+
   val isVip = TournamentRepository.isVipActive(user)
   val minDep = if (isVip) max(1, settings.minDeposit / 2) else settings.minDeposit
 
@@ -118,7 +136,7 @@ fun DepositBottomSheet(
     }
 
   ModalBottomSheet(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
   ) {
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -134,7 +152,7 @@ fun DepositBottomSheet(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(text = "Add Cash", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
+        IconButton(onClick = safeDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
       }
       Spacer(modifier = Modifier.height(10.dp))
 
@@ -182,6 +200,7 @@ fun DepositBottomSheet(
         Spacer(modifier = Modifier.height(10.dp))
         Button(
           onClick = {
+            clearInputOverlays()
             val parsed = amtInput.trim().toIntOrNull() ?: 0
             if (parsed < minDep) {
               onShowToast("Minimum deposit is ₹$minDep", true)
@@ -298,14 +317,20 @@ fun DepositBottomSheet(
           horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
           OutlinedButton(
-            onClick = { step = 1 },
+            onClick = {
+              clearInputOverlays()
+              step = 1
+            },
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.weight(0.45f).height(50.dp),
           ) {
             Text("Back")
           }
           Button(
-            onClick = { onSubmitDeposit(payAmt, utrInput, selectedImageUri, onDismiss) },
+            onClick = {
+              clearInputOverlays()
+              onSubmitDeposit(payAmt, utrInput, selectedImageUri, safeDismiss)
+            },
             enabled = !isBusy,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.weight(1f).height(50.dp).testTag("deposit_confirm_button"),
@@ -342,6 +367,19 @@ fun WithdrawBottomSheet(
   onSubmitWithdraw: (amount: String, upiId: String, accountName: String, onDone: () -> Unit) -> Unit,
   onDismiss: () -> Unit,
 ) {
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
+
   val isVip = TournamentRepository.isVipActive(user)
   val winBal = user?.wallets?.winning?.toInt() ?: 0
   var amt by remember { mutableStateOf("") }
@@ -349,7 +387,7 @@ fun WithdrawBottomSheet(
   var holderName by remember { mutableStateOf("") }
 
   ModalBottomSheet(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
   ) {
     Box(modifier = Modifier.fillMaxWidth()) {
@@ -365,7 +403,7 @@ fun WithdrawBottomSheet(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(text = "Withdraw Winnings", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
+        IconButton(onClick = safeDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
       }
       Spacer(modifier = Modifier.height(10.dp))
       Surface(
@@ -427,7 +465,10 @@ fun WithdrawBottomSheet(
       )
       Spacer(modifier = Modifier.height(16.dp))
       Button(
-        onClick = { onSubmitWithdraw(amt, upi, holderName, onDismiss) },
+        onClick = {
+          clearInputOverlays()
+          onSubmitWithdraw(amt, upi, holderName, safeDismiss)
+        },
         enabled = !isBusy,
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth().height(50.dp).testTag("withdraw_submit_button"),
@@ -461,6 +502,7 @@ fun VipStoreBottomSheet(
   toast: ToastBanner? = null,
   onBuyItem: (itemKey: String, onDone: () -> Unit) -> Unit,
   onOpenDeposit: () -> Unit = {},
+  onRefreshStore: () -> Unit = {},
   onDismiss: () -> Unit,
 ) {
   var selectedTab by remember { mutableIntStateOf(0) }
@@ -515,8 +557,13 @@ fun VipStoreBottomSheet(
               color = BrandGold,
             )
           }
-          IconButton(onClick = onDismiss) {
-            Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onRefreshStore, enabled = !isBusy) {
+              Icon(Icons.Filled.Refresh, contentDescription = "Refresh Balance", tint = Color.White)
+            }
+            IconButton(onClick = onDismiss) {
+              Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+            }
           }
         }
 
@@ -670,7 +717,9 @@ fun VipStoreBottomSheet(
           subtitle = "Show crown & gold border",
           price = pricing.itemCrown,
           owned = ownsCrown,
+          expiryIso = user?.purchasedItemExpiries?.get("gold_crown"),
           accent = BrandGold,
+          isBusy = isBusy,
           onBuy = {
             confirmItem =
               Triple("gold_crown", "Gold Crown for ₹${pricing.itemCrown}", pricing.itemCrown)
@@ -681,7 +730,9 @@ fun VipStoreBottomSheet(
           subtitle = "Verified tick next to your name",
           price = pricing.itemTick,
           owned = ownsTick,
+          expiryIso = user?.purchasedItemExpiries?.get("blue_tick"),
           accent = Color(0xFF1DA1F2),
+          isBusy = isBusy,
           onBuy = {
             confirmItem =
               Triple("blue_tick", "Blue Tick for ₹${pricing.itemTick}", pricing.itemTick)
@@ -692,7 +743,9 @@ fun VipStoreBottomSheet(
           subtitle = "Unlock custom profile picture",
           price = pricing.itemAvatar,
           owned = ownsAvatar,
+          expiryIso = user?.purchasedItemExpiries?.get("avatar_upload"),
           accent = Color.White,
+          isBusy = isBusy,
           onBuy = {
             confirmItem =
               Triple("avatar_upload", "Avatar Upload for ₹${pricing.itemAvatar}", pricing.itemAvatar)
@@ -748,7 +801,7 @@ fun VipStoreBottomSheet(
           Button(
             onClick = {
               confirmItem = null
-              onBuyItem(key, onDismiss)
+              onBuyItem(key) {}
             },
             enabled = !isBusy,
           ) {
@@ -793,9 +846,16 @@ private fun StoreItemRow(
   subtitle: String,
   price: Int,
   owned: Boolean,
+  expiryIso: String? = null,
   accent: Color,
+  isBusy: Boolean = false,
   onBuy: () -> Unit,
 ) {
+  val expMs = TournamentRepository.parseMillis(expiryIso)
+  val expLabel =
+    if (owned && expMs > 0L) "Active until ${TournamentRepository.formatDisplayDate(expMs)}"
+    else subtitle
+
   Card(
     modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
     shape = RoundedCornerShape(12.dp),
@@ -811,17 +871,23 @@ private fun StoreItemRow(
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Column {
+      Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
         Text(title, fontWeight = FontWeight.Bold, color = accent, fontSize = 14.sp)
-        Text(subtitle, fontSize = 11.sp, color = Color(0xFFAAAAAA))
+        Text(
+          text = expLabel,
+          fontSize = 11.sp,
+          color = if (owned) SuccessGreen else Color(0xFFAAAAAA),
+        )
       }
       Button(
         onClick = onBuy,
-        enabled = !owned,
+        enabled = !owned && !isBusy,
         shape = RoundedCornerShape(10.dp),
         colors =
           ButtonDefaults.buttonColors(
             containerColor = if (owned) SuccessGreen else MaterialTheme.colorScheme.primary,
+            disabledContainerColor = if (owned) SuccessGreen.copy(alpha = 0.85f) else Color.Gray,
+            disabledContentColor = Color.White,
           ),
       ) {
         Text(if (owned) "Owned" else "₹$price", fontWeight = FontWeight.Bold)
@@ -863,6 +929,19 @@ fun AirdropDialog(
       if (uri != null) screenshotUri = uri
     }
 
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
+
   val totalSec = remainingMs / 1000L
   val h = totalSec / 3600L
   val m = (totalSec % 3600L) / 60L
@@ -870,7 +949,7 @@ fun AirdropDialog(
   val timerLabel = "Expires in: ${h}h ${m}m ${s}s"
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Box(modifier = Modifier.fillMaxWidth(0.9f)) {
@@ -982,7 +1061,10 @@ fun AirdropDialog(
               }
               Spacer(modifier = Modifier.height(10.dp))
               Button(
-                onClick = { onSubmit(drop, utr, screenshotUri, onDismiss) },
+                onClick = {
+                  clearInputOverlays()
+                  onSubmit(drop, utr, screenshotUri, safeDismiss)
+                },
                 enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
               ) {
@@ -992,7 +1074,10 @@ fun AirdropDialog(
           }
         } else {
           Button(
-            onClick = { onSubmit(drop, "", null, onDismiss) },
+            onClick = {
+              clearInputOverlays()
+              onSubmit(drop, "", null, safeDismiss)
+            },
             enabled = !isBusy,
             colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen),
             modifier = Modifier.fillMaxWidth(),
@@ -1006,7 +1091,7 @@ fun AirdropDialog(
 
         Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(
-          onClick = onDismiss,
+          onClick = safeDismiss,
           border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
           modifier = Modifier.fillMaxWidth(),
         ) {

@@ -64,6 +64,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -104,6 +108,19 @@ fun MatchDetailDialog(
   onDismiss: () -> Unit,
 ) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
+
   val currentUid = user?.uid.orEmpty()
   val isJoined = tournament.joinedUsers.any { it.userDocId == currentUid }
   val mySlotsStr =
@@ -129,7 +146,7 @@ fun MatchDetailDialog(
   }
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Box(modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.88f).imePadding()) {
@@ -155,7 +172,7 @@ fun MatchDetailDialog(
             )
           }
           IconButton(
-            onClick = onDismiss,
+            onClick = safeDismiss,
             modifier =
               Modifier.align(Alignment.TopEnd)
                 .padding(8.dp)
@@ -196,6 +213,7 @@ fun MatchDetailDialog(
                     if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
                   )
                   .clickable {
+                    clearInputOverlays()
                     if (idx == 3 && !isJoined) {
                       onShowToast("Only players who joined can access Chat!", true)
                     } else {
@@ -338,8 +356,12 @@ fun MatchDetailDialog(
                               RoundedCornerShape(8.dp),
                             )
                             .clickable(enabled = !isTaken) {
-                              if (isSelected) selectedSlots.remove(slot)
-                              else selectedSlots.add(slot)
+                              if (isSelected) {
+                                clearInputOverlays()
+                                selectedSlots.remove(slot)
+                              } else {
+                                selectedSlots.add(slot)
+                              }
                             },
                         contentAlignment = Alignment.Center,
                       ) {
@@ -415,11 +437,12 @@ fun MatchDetailDialog(
                   val totalFee = tournament.fee * selectedSlots.size
                   Button(
                     onClick = {
+                      clearInputOverlays()
                       val inputs =
                         selectedSlots.associateWith { s ->
                           (slotNames[s] ?: "") to (slotUids[s] ?: "")
                         }
-                      onJoinMatch(tournament, selectedSlots.toList(), inputs, onDismiss)
+                      onJoinMatch(tournament, selectedSlots.toList(), inputs, safeDismiss)
                     },
                     enabled = !isBusy,
                     shape = RoundedCornerShape(12.dp),
@@ -678,6 +701,7 @@ fun MatchDetailDialog(
                 )
                 IconButton(
                   onClick = {
+                    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
                     onSendChat(tournament.id, chatInput) { chatInput = "" }
                   },
                   modifier =

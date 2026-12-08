@@ -10,6 +10,8 @@ import com.example.data.TournamentRepository
 import com.example.model.AirdropOffer
 import com.example.model.Tournament
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,8 +72,12 @@ class MszViewModel(application: Application) : AndroidViewModel(application) {
 
   private suspend fun onSessionEstablished() {
     try {
-      loadConfigInternal()
-      val profile = repository.fetchUserProfile()
+      val profile = coroutineScope {
+        val configJob = async { loadConfigInternal() }
+        val profileJob = async { repository.fetchUserProfile() }
+        configJob.await()
+        profileJob.await()
+      }
       if (profile == null) {
         repository.logout(decrementLiveCount = false)
         _uiState.update { it.copy(authStage = AuthStage.UNAUTHENTICATED, user = null) }
@@ -85,7 +91,7 @@ class MszViewModel(application: Application) : AndroidViewModel(application) {
       }
       _uiState.update { it.copy(authStage = AuthStage.AUTHENTICATED, user = profile) }
       startLivePolling()
-      repository.incrementLiveCount(1)
+      viewModelScope.launch { repository.incrementLiveCount(1) }
       refreshAllAuthenticatedData()
     } catch (e: Exception) {
       _uiState.update { it.copy(authStage = AuthStage.UNAUTHENTICATED) }
@@ -100,15 +106,91 @@ class MszViewModel(application: Application) : AndroidViewModel(application) {
     checkAirdrop()
   }
 
+  fun refreshCurrentView(showBanner: Boolean = false) {
+    if (_uiState.value.isRefreshing) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isRefreshing = true) }
+      try {
+        coroutineScope {
+          val cfg = async { loadConfigInternal() }
+          val prof = async { runCatching { repository.fetchUserProfile() }.getOrNull() }
+          val tabJob =
+            async {
+              when (_uiState.value.currentTab) {
+                MainTab.HOME -> {
+                  runCatching { repository.fetchHomeData() }.getOrNull()?.let { (b, g, t) ->
+                    _uiState.update { it.copy(banners = b, games = g, tournaments = t) }
+                  }
+                }
+                MainTab.WALLET -> loadTransactionsSync()
+                MainTab.RANK -> {
+                  runCatching { repository.fetchLeaderboard() }.getOrNull()?.let { list ->
+                    _uiState.update { it.copy(leaderboard = list) }
+                  }
+                }
+                MainTab.HELP -> {
+                  runCatching { repository.fetchHomeData() }.getOrNull()?.let { (b, g, t) ->
+                    _uiState.update { it.copy(banners = b, games = g, tournaments = t) }
+                  }
+                }
+                MainTab.PROFILE -> {
+                  runCatching { repository.fetchHomeData() }.getOrNull()?.let { (b, g, t) ->
+                    _uiState.update { it.copy(banners = b, games = g, tournaments = t) }
+                  }
+                }
+              }
+            }
+          cfg.await()
+          prof.await()?.let { profile ->
+            _uiState.update { it.copy(user = profile) }
+          }
+          tabJob.await()
+        }
+        if (showBanner) showToast("Refreshed!")
+      } finally {
+        _uiState.update { it.copy(isRefreshing = false) }
+      }
+    }
+  }
+
+  fun refreshStoreData() {
+    viewModelScope.launch {
+      coroutineScope {
+        val cfg = async { loadConfigInternal() }
+        val prof = async { runCatching { repository.fetchUserProfile() }.getOrNull() }
+        cfg.await()
+        prof.await()?.let { profile -> _uiState.update { it.copy(user = profile) } }
+      }
+    }
+  }
+
+  private suspend fun loadTransactionsSync() {
+    val txns = runCatching { repository.fetchTransactions(_uiState.value.settings.referralBonus) }.getOrNull() ?: return
+    val user = _uiState.value.user
+    val (notifs, unread) =
+      if (user != null) {
+        runCatching { repository.fetchNotifications(user, txns) }.getOrDefault(emptyList<com.example.model.NotificationItem>() to 0)
+      } else {
+        emptyList<com.example.model.NotificationItem>() to 0
+      }
+    _uiState.update {
+      it.copy(transactions = txns, notifications = notifs, unreadNotifCount = unread)
+    }
+  }
+
   private fun startLivePolling() {
     livePollingJob?.cancel()
     livePollingJob =
       viewModelScope.launch {
         while (isActive) {
           runCatching {
-            val status = repository.fetchAppStatus()
-            val liveCount = repository.fetchLiveActiveCount()
-            _uiState.update { it.copy(appStatus = status, liveActiveCount = liveCount) }
+            coroutineScope {
+              val statusJob = async { repository.fetchAppStatus() }
+              val liveJob = async { repository.fetchLiveActiveCount() }
+              val status = statusJob.await()
+              val liveCount = liveJob.await()
+              _uiState.update { it.copy(appStatus = status, liveActiveCount = liveCount) }
+            }
           }
           delay(12_000L)
         }
@@ -125,7 +207,6 @@ class MszViewModel(application: Application) : AndroidViewModel(application) {
       _uiState.update { it.copy(authBusy = true) }
       try {
         repository.login(cleanEmail, password)
-        loadConfigInternal()
         onSessionEstablished()
       } catch (_: Exception) {
         showToast("Login Failed! Check Email/Password.", isError = true)
@@ -416,13 +497,11 @@ class MszViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       _uiState.update { it.copy(isActionBusy = true) }
       try {
-        val name = repository.buyStoreItem(itemKey, user, _uiState.value.settings.pricing)
-        runCatching { repository.fetchUserProfile() }.getOrNull()?.let { p ->
-          _uiState.update { it.copy(user = p) }
-        }
-        loadTransactionsAndNotifications()
-        showToast("$name Activated!")
+        val result = repository.buyStoreItem(itemKey, user, _uiState.value.settings.pricing)
+        _uiState.update { it.copy(user = result.updatedUser) }
+        showToast("${result.itemName} Activated!")
         onSuccess()
+        loadTransactionsAndNotifications()
       } catch (e: Exception) {
         showToast(e.message ?: "Purchase Failed", isError = true)
       } finally {

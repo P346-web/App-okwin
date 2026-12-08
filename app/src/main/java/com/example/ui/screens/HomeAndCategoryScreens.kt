@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -60,6 +61,7 @@ import com.example.ui.components.openExternalUrl
 import com.example.ui.viewmodel.MyMatchFilter
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
   banners: List<BannerItem>,
@@ -68,6 +70,8 @@ fun HomeScreen(
   currentUid: String,
   myMatchFilter: MyMatchFilter,
   isLoading: Boolean,
+  isRefreshing: Boolean = false,
+  onRefresh: () -> Unit = {},
   onSelectFilter: (MyMatchFilter) -> Unit,
   onSelectCategory: (String) -> Unit,
   onOpenMatch: (Tournament) -> Unit,
@@ -79,10 +83,15 @@ fun HomeScreen(
     }
   val gameRows = games.chunked(2)
 
-  LazyColumn(
+  PullToRefreshBox(
+    isRefreshing = isRefreshing,
+    onRefresh = onRefresh,
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(bottom = 110.dp),
   ) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(bottom = 110.dp),
+    ) {
     item {
       if (banners.isNotEmpty()) {
         val pagerState = rememberPagerState(pageCount = { banners.size })
@@ -236,6 +245,7 @@ fun HomeScreen(
       }
     }
   }
+  }
 }
 
 @Composable
@@ -281,6 +291,8 @@ fun CategoryMatchesScreen(
   categoryName: String,
   tournaments: List<Tournament>,
   currentUid: String,
+  isRefreshing: Boolean = false,
+  onRefresh: () -> Unit = {},
   onBack: () -> Unit,
   onOpenMatch: (Tournament) -> Unit,
 ) {
@@ -317,30 +329,36 @@ fun CategoryMatchesScreen(
         ),
     )
 
-    if (filtered.isEmpty()) {
-      Box(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
-        contentAlignment = Alignment.Center,
-      ) {
-        Text(
-          text = "No upcoming matches here.",
-          fontSize = 14.sp,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-        )
-      }
-    } else {
-      LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(top = 10.dp, bottom = 100.dp),
-      ) {
-        items(filtered, key = { "cat_${it.id}" }) { match ->
-          TournamentMatchCard(
-            tournament = match,
-            currentUid = currentUid,
-            isMyMatchView = false,
-            onClick = { onOpenMatch(match) },
+    PullToRefreshBox(
+      isRefreshing = isRefreshing,
+      onRefresh = onRefresh,
+      modifier = Modifier.weight(1f).fillMaxWidth(),
+    ) {
+      if (filtered.isEmpty()) {
+        Box(
+          modifier = Modifier.fillMaxSize().padding(32.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = "No upcoming matches here.",
+            fontSize = 14.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
           )
+        }
+      } else {
+        LazyColumn(
+          modifier = Modifier.fillMaxSize(),
+          contentPadding = PaddingValues(top = 10.dp, bottom = 100.dp),
+        ) {
+          items(filtered, key = { "cat_${it.id}" }) { match ->
+            TournamentMatchCard(
+              tournament = match,
+              currentUid = currentUid,
+              isMyMatchView = false,
+              onClick = { onOpenMatch(match) },
+            )
+          }
         }
       }
     }

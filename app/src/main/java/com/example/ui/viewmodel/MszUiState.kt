@@ -70,5 +70,6 @@ data class MszUiState(
   val globalChatMessages: List<ChatMessage> = emptyList(),
   val directMessages: List<ChatMessage> = emptyList(),
   val isActionBusy: Boolean = false,
+  val isRefreshing: Boolean = false,
   val toast: ToastBanner? = null,
 )

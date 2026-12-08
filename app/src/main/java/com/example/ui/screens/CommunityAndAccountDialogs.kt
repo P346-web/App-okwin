@@ -76,6 +76,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -266,6 +270,15 @@ fun ChatModalDialog(
 ) {
   var input by remember { mutableStateOf("") }
   val listState = rememberLazyListState()
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val safeDismiss = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+    onDismiss()
+  }
 
   DisposableEffect(Unit) {
     onStartPolling()
@@ -279,7 +292,7 @@ fun ChatModalDialog(
   }
 
   Dialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
   ) {
     Box(modifier = Modifier.fillMaxWidth(0.94f).fillMaxHeight(0.85f).imePadding()) {
@@ -313,7 +326,7 @@ fun ChatModalDialog(
               color = if (isVipSupport) Color(0xFF00BFFF) else MaterialTheme.colorScheme.primary,
             )
           }
-          IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
+          IconButton(onClick = safeDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -358,7 +371,10 @@ fun ChatModalDialog(
             modifier = Modifier.weight(1f),
           )
           IconButton(
-            onClick = { onSendMessage(input) { input = "" } },
+            onClick = {
+              if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+              onSendMessage(input) { input = "" }
+            },
             modifier =
               Modifier.size(48.dp)
                 .clip(CircleShape)
@@ -756,8 +772,20 @@ fun EditNameDialog(
   onDismiss: () -> Unit,
 ) {
   var name by remember { mutableStateOf(initialName) }
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
   AlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     title = { Text("Edit Username (Free)", fontWeight = FontWeight.Bold) },
     text = {
       Column {
@@ -782,14 +810,17 @@ fun EditNameDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSave(name, onDismiss) },
+        onClick = {
+          clearInputOverlays()
+          onSave(name, safeDismiss)
+        },
         enabled = !isBusy,
       ) {
         Text("Save Changes", fontWeight = FontWeight.Bold)
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) { Text("Cancel") }
+      TextButton(onClick = safeDismiss) { Text("Cancel") }
     },
   )
 }
@@ -802,8 +833,20 @@ fun ChangePasswordDialog(
   onDismiss: () -> Unit,
 ) {
   var newPass by remember { mutableStateOf("") }
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  val clearInputOverlays = {
+    if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+  val safeDismiss = {
+    clearInputOverlays()
+    onDismiss()
+  }
   AlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = safeDismiss,
     title = { Text("Change Password (₹10 Fee)", fontWeight = FontWeight.Bold) },
     text = {
       Column {
@@ -829,14 +872,17 @@ fun ChangePasswordDialog(
     },
     confirmButton = {
       Button(
-        onClick = { onSubmit(newPass, onDismiss) },
+        onClick = {
+          clearInputOverlays()
+          onSubmit(newPass, safeDismiss)
+        },
         enabled = !isBusy,
       ) {
         Text("Pay ₹10 & Update", fontWeight = FontWeight.Bold)
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) { Text("Cancel") }
+      TextButton(onClick = safeDismiss) { Text("Cancel") }
     },
   )
 }

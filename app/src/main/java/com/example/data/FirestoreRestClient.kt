@@ -10,8 +10,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -36,7 +38,14 @@ class FirestoreRestClient(private val context: Context) {
   private val projectId: String = context.getString(R.string.firebase_project_id)
   private val imgbbKey: String = context.getString(R.string.imgbb_api_key)
 
-  private val client = OkHttpClient.Builder().build()
+  private val client =
+    OkHttpClient.Builder()
+      .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+      .connectTimeout(15, TimeUnit.SECONDS)
+      .readTimeout(20, TimeUnit.SECONDS)
+      .writeTimeout(20, TimeUnit.SECONDS)
+      .retryOnConnectionFailure(true)
+      .build()
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
   private val firestoreBaseUrl =

@@ -39,12 +39,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +59,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -77,12 +83,15 @@ import com.example.ui.theme.ErrorRed
 import com.example.ui.theme.SuccessGreen
 import kotlin.math.ceil
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
   user: UserProfile?,
   settings: AppSettings,
   tournaments: List<Tournament>,
   isBusy: Boolean,
+  isRefreshing: Boolean = false,
+  onRefresh: () -> Unit = {},
   onOpenAvatarPicker: () -> Unit,
   onOpenEditName: () -> Unit,
   onOpenLevelModal: () -> Unit,
@@ -97,6 +106,9 @@ fun ProfileScreen(
   onLogout: () -> Unit,
 ) {
   val context = LocalContext.current
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
   var redeemInput by remember { mutableStateOf("") }
 
   val uid = user?.uid.orEmpty()
@@ -109,10 +121,15 @@ fun ProfileScreen(
   val hasCrown = isVip || TournamentRepository.ownsItem(user, "gold_crown")
   val hasTick = isVip || TournamentRepository.ownsItem(user, "blue_tick")
 
-  LazyColumn(
+  PullToRefreshBox(
+    isRefreshing = isRefreshing,
+    onRefresh = onRefresh,
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(bottom = 110.dp),
   ) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize(),
+      contentPadding = PaddingValues(bottom = 110.dp),
+    ) {
     item {
       Column(
         modifier =
@@ -335,7 +352,12 @@ fun ProfileScreen(
                 modifier = Modifier.weight(1f).testTag("redeem_code_input"),
               )
               Button(
-                onClick = { onRedeemCode(redeemInput) { redeemInput = "" } },
+                onClick = {
+                  if (textToolbar.status == TextToolbarStatus.Shown) textToolbar.hide()
+                  focusManager.clearFocus(force = true)
+                  keyboardController?.hide()
+                  onRedeemCode(redeemInput) { redeemInput = "" }
+                },
                 enabled = !isBusy,
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.height(54.dp).testTag("redeem_apply_button"),
@@ -473,6 +495,7 @@ fun ProfileScreen(
         }
       }
     }
+  }
   }
 }
 

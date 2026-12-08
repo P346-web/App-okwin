@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Paragliding
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.EmojiEvents
 import androidx.compose.material.icons.outlined.HeadsetMic
@@ -78,6 +79,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -130,6 +135,23 @@ class MainActivity : ComponentActivity() {
     setContent {
       val viewModel: MszViewModel = viewModel()
       val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+      val focusManager = LocalFocusManager.current
+      val keyboardController = LocalSoftwareKeyboardController.current
+      val textToolbar = LocalTextToolbar.current
+
+      LaunchedEffect(
+        uiState.authStage,
+        uiState.currentTab,
+        uiState.selectedCategory,
+        uiState.forceUpdateRequired,
+        uiState.appStatus,
+      ) {
+        if (textToolbar.status == TextToolbarStatus.Shown) {
+          textToolbar.hide()
+        }
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+      }
 
       LaunchedEffect(uiState.toast?.id) {
         if (uiState.toast != null) {
@@ -235,6 +257,33 @@ private fun AuthenticatedAppContent(
   var policyDialogTitle by remember { mutableStateOf<String?>(null) }
   var showLogoutConfirm by remember { mutableStateOf(false) }
 
+  val focusManager = LocalFocusManager.current
+  val keyboardController = LocalSoftwareKeyboardController.current
+  val textToolbar = LocalTextToolbar.current
+  LaunchedEffect(
+    selectedMatchId,
+    showDepositSheet,
+    showWithdrawSheet,
+    showVipStoreSheet,
+    showAirdropDialog,
+    showAvatarSheet,
+    showGlobalChat,
+    showDirectMessages,
+    showNotificationsSheet,
+    showReferSheet,
+    showLevelDialog,
+    showEditNameDialog,
+    showChangePasswordDialog,
+    policyDialogTitle,
+    showLogoutConfirm,
+  ) {
+    if (textToolbar.status == TextToolbarStatus.Shown) {
+      textToolbar.hide()
+    }
+    focusManager.clearFocus(force = true)
+    keyboardController?.hide()
+  }
+
   var lastHandledAirdropSignal by remember { mutableIntStateOf(0) }
   LaunchedEffect(uiState.openAirdropModalSignal) {
     if (uiState.openAirdropModalSignal > lastHandledAirdropSignal && uiState.activeAirdrop != null) {
@@ -299,6 +348,24 @@ private fun AuthenticatedAppContent(
             }
           },
           actions = {
+            IconButton(
+              onClick = { viewModel.refreshCurrentView(showBanner = true) },
+              enabled = !uiState.isRefreshing,
+              modifier = Modifier.testTag("top_refresh_button"),
+            ) {
+              if (uiState.isRefreshing) {
+                CircularProgressIndicator(
+                  strokeWidth = 2.dp,
+                  modifier = Modifier.size(18.dp),
+                )
+              } else {
+                Icon(
+                  imageVector = Icons.Filled.Refresh,
+                  contentDescription = "Refresh",
+                )
+              }
+            }
+
             IconButton(
               onClick = {
                 viewModel.markNotificationsOpened()
@@ -419,6 +486,8 @@ private fun AuthenticatedAppContent(
           categoryName = activeCategory,
           tournaments = uiState.tournaments,
           currentUid = uiState.user?.uid.orEmpty(),
+          isRefreshing = uiState.isRefreshing,
+          onRefresh = { viewModel.refreshCurrentView() },
           onBack = viewModel::closeCategory,
           onOpenMatch = { selectedMatchId = it.id },
         )
@@ -432,6 +501,8 @@ private fun AuthenticatedAppContent(
               currentUid = uiState.user?.uid.orEmpty(),
               myMatchFilter = uiState.myMatchFilter,
               isLoading = uiState.isHomeLoading,
+              isRefreshing = uiState.isRefreshing,
+              onRefresh = { viewModel.refreshCurrentView() },
               onSelectFilter = viewModel::setMyMatchFilter,
               onSelectCategory = viewModel::openCategory,
               onOpenMatch = { selectedMatchId = it.id },
@@ -442,6 +513,8 @@ private fun AuthenticatedAppContent(
               user = uiState.user,
               transactions = uiState.transactions,
               isLoading = uiState.isWalletLoading,
+              isRefreshing = uiState.isRefreshing,
+              onRefresh = { viewModel.refreshCurrentView() },
               onOpenDeposit = {
                 viewModel.refreshProfile()
                 showDepositSheet = true
@@ -456,6 +529,8 @@ private fun AuthenticatedAppContent(
             LeaderboardScreen(
               entries = uiState.leaderboard,
               isLoading = uiState.isLeaderboardLoading,
+              isRefreshing = uiState.isRefreshing,
+              onRefresh = { viewModel.refreshCurrentView() },
             )
           }
           MainTab.HELP -> {
@@ -470,11 +545,13 @@ private fun AuthenticatedAppContent(
               settings = uiState.settings,
               tournaments = uiState.tournaments,
               isBusy = uiState.isActionBusy,
+              isRefreshing = uiState.isRefreshing,
+              onRefresh = { viewModel.refreshCurrentView() },
               onOpenAvatarPicker = { showAvatarSheet = true },
               onOpenEditName = { showEditNameDialog = true },
               onOpenLevelModal = { showLevelDialog = true },
               onOpenVipStore = {
-                viewModel.refreshProfile()
+                viewModel.refreshStoreData()
                 showVipStoreSheet = true
               },
               onOpenDirectMessage = {
@@ -590,6 +667,7 @@ private fun AuthenticatedAppContent(
         viewModel.refreshProfile()
         showDepositSheet = true
       },
+      onRefreshStore = viewModel::refreshStoreData,
       onDismiss = { showVipStoreSheet = false },
     )
   }
@@ -618,7 +696,7 @@ private fun AuthenticatedAppContent(
       onSelectEmoji = viewModel::selectAvatarEmoji,
       onUploadPhoto = viewModel::uploadAvatarPhoto,
       onLockedUploadClick = {
-        viewModel.refreshProfile()
+        viewModel.refreshStoreData()
         showVipStoreSheet = true
       },
       onDismiss = { showAvatarSheet = false },
