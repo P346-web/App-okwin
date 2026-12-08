@@ -1,0 +1,1601 @@
+package com.example.data
+
+import android.net.Uri
+import com.example.model.AirdropOffer
+import com.example.model.AppSettings
+import com.example.model.AppStatusConfig
+import com.example.model.AppThemePreset
+import com.example.model.AuthSession
+import com.example.model.BannerItem
+import com.example.model.ChatMessage
+import com.example.model.GameCategory
+import com.example.model.JoinedPlayer
+import com.example.model.LeaderboardEntry
+import com.example.model.NotificationItem
+import com.example.model.PricingConfig
+import com.example.model.RankTier
+import com.example.model.ReferralItem
+import com.example.model.SocialLinks
+import com.example.model.Tournament
+import com.example.model.TransactionItem
+import com.example.model.UserProfile
+import com.example.model.WalletBalances
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.random.Random
+
+class TournamentRepository(
+  private val rest: FirestoreRestClient,
+  private val sessionStore: SessionStore,
+) {
+  private var cachedSession: AuthSession? = null
+
+  suspend fun restoreSession(): AuthSession? {
+    val stored = sessionStore.loadSession() ?: return null
+    cachedSession = stored
+    return ensureFreshSession()
+  }
+
+  private suspend fun ensureFreshSession(): AuthSession? {
+    val current = cachedSession ?: sessionStore.loadSession() ?: return null
+    if (System.currentTimeMillis() < current.expiresAtMillis) {
+      return current
+    }
+    return try {
+      val refreshed = rest.refreshIdToken(current.refreshToken, current.email)
+      cachedSession = refreshed
+      sessionStore.saveSession(refreshed)
+      refreshed
+    } catch (_: Exception) {
+      sessionStore.clearSession()
+      cachedSession = null
+      null
+    }
+  }
+
+  private suspend fun requireSession(): AuthSession {
+    return ensureFreshSession() ?: throw IllegalStateException("Session expired. Please login again.")
+  }
+
+  suspend fun login(email: String, password: String): AuthSession {
+    val session = rest.signInWithPassword(email, password)
+    cachedSession = session
+    sessionStore.saveSession(session)
+    return session
+  }
+
+  suspend fun register(
+    ffName: String,
+    email: String,
+    password: String,
+    referralCode: String,
+    settings: AppSettings,
+  ): AuthSession {
+    val session = rest.signUpWithPassword(email, password)
+    cachedSession = session
+    sessionStore.saveSession(session)
+
+    val cleanPrefix =
+      settings.appName
+        .replace("\\s+".toRegex(), "")
+        .take(4)
+        .uppercase(Locale.US)
+        .ifBlank { "APP" }
+    val myRefCode = "$cleanPrefix${Random.nextInt(1000, 10000)}"
+    val signupBonus = settings.signupBonus.toDouble()
+    val currentMonth = Calendar.getInstance().get(Calendar.MONTH)
+
+    val userFields =
+      mapOf(
+        "ffName" to ffName,
+        "email" to email,
+        "wallets" to mapOf("winning" to 0.0, "deposit" to 0.0, "bonus" to signupBonus),
+        "purchasedItems" to emptyList<String>(),
+        "purchasedItemExpiries" to emptyMap<String, String>(),
+        "status" to "Active",
+        "myReferralCode" to myRefCode,
+        "avatar" to "👦",
+        "notifOn" to true,
+        "createdAt" to FirestoreRestClient.nowTimestamp(),
+        "lastRankMonth" to currentMonth,
+        "currentMonthWinnings" to 0.0,
+      )
+    rest.createDocument("users", userFields, documentId = session.uid, idToken = session.idToken)
+
+    if (signupBonus > 0) {
+      rest.createDocument(
+        "transactions",
+        mapOf(
+          "userId" to session.uid,
+          "type" to "Signup Bonus",
+          "desc" to "Welcome Bonus",
+          "amount" to signupBonus,
+          "status" to "Success",
+          "date" to FirestoreRestClient.nowTimestamp(),
+        ),
+        idToken = session.idToken,
+      )
+    }
+
+    if (referralCode.isNotBlank()) {
+      runCatching {
+        val matches =
+          rest.runQuery(
+            collectionId = "users",
+            whereField = "myReferralCode",
+            whereValue = referralCode,
+            limit = 1,
+            idToken = session.idToken,
+          )
+        val referrer = matches.firstOrNull()
+        if (referrer != null) {
+          rest.createDocument(
+            "referrals",
+            mapOf(
+              "referrerUid" to referrer.id,
+              "referrerName" to referrer.data.str("ffName"),
+              "referrerEmail" to referrer.data.str("email"),
+              "refereeUid" to session.uid,
+              "refereeName" to ffName,
+              "refereeEmail" to email,
+              "code" to referralCode,
+              "status" to "Pending",
+              "createdAt" to FirestoreRestClient.nowTimestamp(),
+            ),
+            idToken = session.idToken,
+          )
+        }
+      }
+    }
+    return session
+  }
+
+  suspend fun logout(decrementLiveCount: Boolean = true) {
+    val session = ensureFreshSession()
+    if (decrementLiveCount && session != null) {
+      runCatching {
+        rest.incrementFields("settings/liveStats", mapOf("activeCount" to -1), session.idToken)
+      }
+    }
+    cachedSession = null
+    sessionStore.clearSession()
+  }
+
+  suspend fun incrementLiveCount(delta: Int) {
+    val session = ensureFreshSession() ?: return
+    runCatching {
+      rest.incrementFields("settings/liveStats", mapOf("activeCount" to delta), session.idToken)
+    }
+  }
+
+  suspend fun fetchAppConfig(): Triple<AppSettings, SocialLinks, Int> {
+    val token = ensureFreshSession()?.idToken
+    val themeDoc = runCatching { rest.getDocument("settings/theme", token) }.getOrNull()
+    val genDoc = runCatching { rest.getDocument("settings/general", token) }.getOrNull()
+    val widDoc = runCatching { rest.getDocument("settings/withdrawLimits", token) }.getOrNull()
+    val socDoc = runCatching { rest.getDocument("settings/socials", token) }.getOrNull()
+    val refDoc = runCatching { rest.getDocument("settings/referral", token) }.getOrNull()
+    val priceDoc = runCatching { rest.getDocument("settings/pricing", token) }.getOrNull()
+    val liveDoc = runCatching { rest.getDocument("settings/liveStats", token) }.getOrNull()
+
+    val themePreset =
+      when (themeDoc?.data?.str("activeTheme")?.lowercase(Locale.US)) {
+        "blue" -> AppThemePreset.BLUE
+        "green" -> AppThemePreset.GREEN
+        "red" -> AppThemePreset.RED
+        else -> AppThemePreset.ORANGE
+      }
+
+    val pricing =
+      PricingConfig(
+        vipWeekly = priceDoc?.data?.int("vipWeekly", 49) ?: 49,
+        vipMonthly = priceDoc?.data?.int("vipMonthly", 149) ?: 149,
+        itemCrown = priceDoc?.data?.int("itemCrown", 20) ?: 20,
+        itemTick = priceDoc?.data?.int("itemTick", 20) ?: 20,
+        itemAvatar = priceDoc?.data?.int("itemAvatar", 15) ?: 15,
+      )
+
+    val settings =
+      AppSettings(
+        appName = genDoc?.data?.str("appName").takeUnless { it.isNullOrBlank() } ?: "Okwin eSports",
+        logoUrl = genDoc?.data?.str("logoUrl").orEmpty(),
+        whatsapp = genDoc?.data?.str("whatsapp").orEmpty(),
+        upiId = genDoc?.data?.str("upiId").orEmpty(),
+        minDeposit = genDoc?.data?.int("minDeposit", 10) ?: 10,
+        signupBonus = genDoc?.data?.int("signupBonus", 0) ?: 0,
+        latestVersion = genDoc?.data?.int("latestVersion", 1) ?: 1,
+        updateLink = genDoc?.data?.str("updateLink").orEmpty(),
+        privacyPolicy = genDoc?.data?.str("privacyPolicy").orEmpty(),
+        fairPlayPolicy = genDoc?.data?.str("fairPlayPolicy").orEmpty(),
+        widMin = widDoc?.data?.int("min", 50) ?: 50,
+        widMax = widDoc?.data?.int("max", 5000) ?: 5000,
+        referralBonus = refDoc?.data?.int("bonusAmount", 0) ?: 0,
+        pricing = pricing,
+        themePreset = themePreset,
+      )
+
+    val socials =
+      SocialLinks(
+        whatsapp = socDoc?.data?.str("whatsapp").orEmpty(),
+        instagram = socDoc?.data?.str("instagram").orEmpty(),
+        discord = socDoc?.data?.str("discord").orEmpty(),
+        telegram = socDoc?.data?.str("telegram").orEmpty(),
+        youtube = socDoc?.data?.str("youtube").orEmpty(),
+      )
+
+    val liveCount = liveDoc?.data?.int("activeCount", 0) ?: 0
+    return Triple(settings, socials, liveCount)
+  }
+
+  suspend fun fetchAppStatus(): AppStatusConfig {
+    val token = ensureFreshSession()?.idToken
+    val doc = runCatching { rest.getDocument("settings/appStatus", token) }.getOrNull() ?: return AppStatusConfig()
+    return AppStatusConfig(
+      status = doc.data.str("status").ifBlank { "open" },
+      message = doc.data.str("message"),
+      start = doc.data.str("start"),
+      end = doc.data.str("end"),
+    )
+  }
+
+  suspend fun fetchLiveActiveCount(): Int {
+    val token = ensureFreshSession()?.idToken
+    val doc = runCatching { rest.getDocument("settings/liveStats", token) }.getOrNull()
+    return doc?.data?.int("activeCount", 0) ?: 0
+  }
+
+  suspend fun fetchUserProfile(): UserProfile? {
+    val session = requireSession()
+    val doc = rest.getDocument("users/${session.uid}", session.idToken) ?: return null
+    var profile = parseUserProfile(doc)
+    val currentMonth = Calendar.getInstance().get(Calendar.MONTH)
+    if (profile.lastRankMonth != currentMonth) {
+      runCatching {
+        rest.patchDocument(
+          "users/${session.uid}",
+          mapOf("currentMonthWinnings" to 0.0, "lastRankMonth" to currentMonth),
+          listOf("currentMonthWinnings", "lastRankMonth"),
+          session.idToken,
+        )
+        profile = profile.copy(currentMonthWinnings = 0.0, lastRankMonth = currentMonth)
+      }
+    }
+    return profile
+  }
+
+  suspend fun fetchHomeData(): Triple<List<BannerItem>, List<GameCategory>, List<Tournament>> {
+    val token = requireSession().idToken
+    val banners =
+      runCatching { rest.listCollection("admin_banners", token) }
+        .getOrDefault(emptyList())
+        .map { BannerItem(id = it.id, url = it.data.str("url"), link = it.data.str("link")) }
+
+    val games =
+      runCatching { rest.listCollection("admin_games", token) }
+        .getOrDefault(emptyList())
+        .map { GameCategory(id = it.id, name = it.data.str("name"), url = it.data.str("url")) }
+
+    val tournaments =
+      runCatching { rest.listCollection("tournaments", token) }
+        .getOrDefault(emptyList())
+        .map { parseTournament(it) }
+
+    return Triple(banners, games, tournaments)
+  }
+
+  suspend fun joinTournament(
+    tournament: Tournament,
+    slots: List<Int>,
+    playerInputs: Map<Int, Pair<String, String>>,
+    user: UserProfile,
+    allTournaments: List<Tournament>,
+    referralBonusAmount: Int,
+  ): UserProfile {
+    val session = requireSession()
+    val isVip = isVipActive(user)
+    val hasCrown = ownsItem(user, "gold_crown")
+    val hasTick = ownsItem(user, "blue_tick")
+    val playedCount =
+      allTournaments.count { t -> t.joinedUsers.any { it.userDocId == user.uid } }
+    val level = (playedCount / 10) + 1
+    val rankName = getRankTier(user.currentMonthWinnings).name
+
+    val nowIso = FirestoreRestClient.formatIsoUtc(System.currentTimeMillis())
+    val newPlayers =
+      slots.sorted().map { slot ->
+        val (fName, fUid) = playerInputs[slot] ?: ("" to "")
+        mapOf(
+          "userDocId" to user.uid,
+          "ffName" to fName.trim(),
+          "ffUid" to fUid.trim(),
+          "slot" to slot,
+          "avatar" to user.avatar,
+          "joinedAt" to nowIso,
+          "vip" to isVip,
+          "crown" to hasCrown,
+          "tick" to hasTick,
+          "level" to level,
+          "rank" to rankName,
+        )
+      }
+
+    val totalFee = tournament.fee.toDouble() * slots.size
+    val maxBonusAllowed = totalFee * 0.40
+    val bonusToUse = min(user.wallets.bonus, maxBonusAllowed)
+    val remainingFee = totalFee - bonusToUse
+    if (user.wallets.deposit + user.wallets.winning < remainingFee) {
+      throw IllegalStateException(
+        "Insufficient Balance. You need at least ₹${remainingFee.toInt()} in Deposit/Winning wallets.",
+      )
+    }
+
+    var newDep = user.wallets.deposit
+    var newWin = user.wallets.winning
+    val newBon = user.wallets.bonus - bonusToUse
+    var rem = remainingFee
+    if (newDep >= rem) {
+      newDep -= rem
+      rem = 0.0
+    } else {
+      rem -= newDep
+      newDep = 0.0
+    }
+    if (rem > 0 && newWin >= rem) {
+      newWin -= rem
+    }
+
+    // Re-fetch latest tournament to avoid overwriting concurrent joins
+    val latestDoc = rest.getDocument("tournaments/${tournament.id}", session.idToken)
+    val latestJoinedRaw =
+      (latestDoc?.data?.get("joinedUsers") as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+    val alreadyTakenSlots =
+      latestJoinedRaw.mapNotNull { (it["slot"] as? Number)?.toInt() }.toSet()
+    val conflictingSlot = slots.firstOrNull { it in alreadyTakenSlots }
+    if (conflictingSlot != null) {
+      throw IllegalStateException("Slot #$conflictingSlot was just taken. Please pick another slot.")
+    }
+
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf(
+        "wallets.deposit" to newDep,
+        "wallets.winning" to newWin,
+        "wallets.bonus" to newBon,
+      ),
+      listOf("wallets.deposit", "wallets.winning", "wallets.bonus"),
+      session.idToken,
+    )
+
+    val mergedJoined = latestJoinedRaw + newPlayers
+    rest.patchDocument(
+      "tournaments/${tournament.id}",
+      mapOf("joinedUsers" to mergedJoined),
+      listOf("joinedUsers"),
+      session.idToken,
+    )
+
+    val serialTag = tournament.serial?.takeIf { it.isNotBlank() }?.let { " [#$it]" }.orEmpty()
+    val descText =
+      if (slots.size > 1) "Joined ${tournament.name}$serialTag (${slots.size} Slots)"
+      else "Joined ${tournament.name}$serialTag (Slot ${slots.first()})"
+
+    rest.createDocument(
+      "transactions",
+      mapOf(
+        "userId" to session.uid,
+        "type" to "Match Entry",
+        "desc" to descText,
+        "amount" to totalFee,
+        "status" to "Success",
+        "date" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+
+    // Unlock pending referral on first match
+    runCatching {
+      val pendingRefs =
+        rest.runQuery(
+          collectionId = "referrals",
+          whereField = "refereeUid",
+          whereValue = session.uid,
+          whereField2 = "status",
+          whereValue2 = "Pending",
+          idToken = session.idToken,
+        )
+      if (pendingRefs.isNotEmpty()) {
+        val refDoc = pendingRefs.first()
+        rest.patchDocument(
+          "referrals/${refDoc.id}",
+          mapOf("status" to "Approved"),
+          listOf("status"),
+          session.idToken,
+        )
+        val referrerId = refDoc.data.str("referrerUid")
+        if (referrerId.isNotBlank() && referralBonusAmount > 0) {
+          rest.incrementFields(
+            "users/$referrerId",
+            mapOf("wallets.bonus" to referralBonusAmount.toDouble()),
+            session.idToken,
+          )
+          rest.createDocument(
+            "transactions",
+            mapOf(
+              "userId" to referrerId,
+              "type" to "Referral Bonus",
+              "desc" to "Referred ${user.ffName} (Played 1st Match)",
+              "amount" to referralBonusAmount.toDouble(),
+              "status" to "Success",
+              "date" to FirestoreRestClient.nowTimestamp(),
+            ),
+            idToken = session.idToken,
+          )
+        }
+      }
+    }
+
+    return user.copy(
+      wallets = user.wallets.copy(deposit = newDep, winning = newWin, bonus = newBon),
+    )
+  }
+
+  suspend fun fetchTransactions(referralBonus: Int): List<TransactionItem> {
+    val session = requireSession()
+    val txDocs =
+      runCatching {
+        rest.runQuery("transactions", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
+      }.getOrDefault(emptyList())
+    val depDocs =
+      runCatching {
+        rest.runQuery("deposits", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
+      }.getOrDefault(emptyList())
+    val widDocs =
+      runCatching {
+        rest.runQuery("withdrawals", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
+      }.getOrDefault(emptyList())
+    val refDocs =
+      runCatching {
+        rest.runQuery("referrals", whereField = "referrerUid", whereValue = session.uid, idToken = session.idToken)
+      }.getOrDefault(emptyList())
+
+    val items = mutableListOf<TransactionItem>()
+    val plusTypes =
+      setOf(
+        "Redeem Code",
+        "Signup Bonus",
+        "Prize Distribution",
+        "Deposit",
+        "Referral Bonus",
+        "Refund",
+        "Admin Add",
+        "Level Bonus",
+        "Airdrop",
+      )
+    val minusTypes =
+      setOf("Match Entry", "Withdraw", "Store Purchase", "Password Change Fee", "Penalty")
+
+    txDocs.forEach { d ->
+      val type = d.data.str("type")
+      if (type != "Deposit Req" && type != "Withdraw Req") {
+        val ms = parseMillis(d.data["date"] ?: d.data["createdAt"])
+        items.add(
+          TransactionItem(
+            id = d.id,
+            type = type,
+            desc = d.data.str("desc"),
+            amount = d.data.dbl("amount"),
+            status = d.data.str("status").ifBlank { "Success" },
+            timestampMillis = ms,
+            isCredit = type in plusTypes,
+            isDebit = type in minusTypes,
+          ),
+        )
+      }
+    }
+
+    depDocs.forEach { d ->
+      val status = d.data.str("status")
+      val reason = d.data.str("rejectReason")
+      var desc = "Via ${d.data.str("type")}"
+      if (status == "Rejected" && reason.isNotBlank()) desc += " (Reason: $reason)"
+      items.add(
+        TransactionItem(
+          id = "dep_${d.id}",
+          type = "Deposit",
+          desc = desc,
+          amount = d.data.dbl("amount"),
+          status = status,
+          timestampMillis = parseMillis(d.data["createdAt"]),
+          isCredit = true,
+          rejectReason = reason,
+        ),
+      )
+    }
+
+    widDocs.forEach { d ->
+      val status = d.data.str("status")
+      val reason = d.data.str("rejectReason")
+      var desc = "To ${d.data.str("upiId")}"
+      if (status == "Rejected" && reason.isNotBlank()) desc += " (Reason: $reason)"
+      items.add(
+        TransactionItem(
+          id = "wid_${d.id}",
+          type = "Withdraw",
+          desc = desc,
+          amount = d.data.dbl("amount"),
+          status = status,
+          timestampMillis = parseMillis(d.data["createdAt"]),
+          isDebit = true,
+          rejectReason = reason,
+        ),
+      )
+    }
+
+    refDocs.forEach { d ->
+      if (d.data.str("status") == "Approved") {
+        items.add(
+          TransactionItem(
+            id = "ref_${d.id}",
+            type = "Referral Bonus",
+            desc = "Referred ${d.data.str("refereeName")}",
+            amount = referralBonus.toDouble(),
+            status = "Success",
+            timestampMillis = parseMillis(d.data["createdAt"]),
+            isCredit = true,
+          ),
+        )
+      }
+    }
+
+    return items.sortedByDescending { it.timestampMillis }
+  }
+
+  suspend fun submitDeposit(amount: Int, utr: String, screenshotUri: Uri?, userEmail: String) {
+    val session = requireSession()
+    var proof = utr.trim()
+    var type = "UTR"
+    if (screenshotUri != null) {
+      proof = rest.uploadImageToImgBb(screenshotUri)
+      type = "Screenshot"
+    }
+    rest.createDocument(
+      "deposits",
+      mapOf(
+        "userId" to session.uid,
+        "userEmail" to userEmail,
+        "amount" to amount,
+        "type" to type,
+        "proofUrl" to proof,
+        "status" to "Pending",
+        "createdAt" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+  }
+
+  suspend fun submitWithdraw(
+    amount: Int,
+    upiId: String,
+    accountName: String,
+    user: UserProfile,
+    settings: AppSettings,
+  ) {
+    val session = requireSession()
+    if (amount < settings.widMin || amount > settings.widMax) {
+      throw IllegalArgumentException("Amount must be between ₹${settings.widMin} and ₹${settings.widMax}")
+    }
+    if (amount > user.wallets.winning) {
+      throw IllegalArgumentException("Insufficient Winning Balance!")
+    }
+
+    val startOfDayMillis =
+      Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+      }.timeInMillis
+
+    val todaysCount =
+      runCatching {
+        rest.runQuery("withdrawals", whereField = "userId", whereValue = session.uid, idToken = session.idToken)
+          .count { parseMillis(it.data["createdAt"]) >= startOfDayMillis }
+      }.getOrDefault(0)
+
+    val maxDaily = if (isVipActive(user)) 3 else 1
+    if (todaysCount >= maxDaily) {
+      throw IllegalStateException("Daily limit reached! You can withdraw $maxDaily time(s) a day.")
+    }
+
+    rest.incrementFields(
+      "users/${session.uid}",
+      mapOf("wallets.winning" to -amount.toDouble()),
+      session.idToken,
+    )
+    rest.createDocument(
+      "withdrawals",
+      mapOf(
+        "userId" to session.uid,
+        "userEmail" to user.email,
+        "amount" to amount,
+        "upiId" to upiId.trim(),
+        "accountName" to accountName.trim(),
+        "status" to "Pending",
+        "createdAt" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+  }
+
+  suspend fun redeemGiftCode(code: String, user: UserProfile): Int {
+    val session = requireSession()
+    val matches =
+      rest.runQuery(
+        collectionId = "redeem_codes",
+        whereField = "code",
+        whereValue = code.trim(),
+        whereField2 = "status",
+        whereValue2 = "Active",
+        limit = 1,
+        idToken = session.idToken,
+      )
+    val doc = matches.firstOrNull() ?: throw IllegalStateException("Invalid or Used Code!")
+    val amount = doc.data.int("amount", 0)
+    rest.incrementFields(
+      "users/${session.uid}",
+      mapOf("wallets.bonus" to amount.toDouble()),
+      session.idToken,
+    )
+    rest.patchDocument(
+      "redeem_codes/${doc.id}",
+      mapOf("status" to "Used by ${user.ffName.ifBlank { "User" }}"),
+      listOf("status"),
+      session.idToken,
+    )
+    rest.createDocument(
+      "transactions",
+      mapOf(
+        "userId" to session.uid,
+        "type" to "Redeem Code",
+        "desc" to code.trim(),
+        "amount" to amount.toDouble(),
+        "status" to "Success",
+        "date" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+    return amount
+  }
+
+  suspend fun buyStoreItem(itemKey: String, user: UserProfile, pricing: PricingConfig): String {
+    val session = requireSession()
+    if (itemKey != "vip_weekly" && itemKey != "vip_monthly" && ownsItem(user, itemKey)) {
+      throw IllegalStateException("You already own this item!")
+    }
+
+    val (price, name, isVip) =
+      when (itemKey) {
+        "vip_weekly" -> Triple(pricing.vipWeekly, "Weekly VIP", true)
+        "vip_monthly" -> Triple(pricing.vipMonthly, "Monthly VIP", true)
+        "gold_crown" -> Triple(pricing.itemCrown, "Gold Crown", false)
+        "blue_tick" -> Triple(pricing.itemTick, "Blue Tick", false)
+        "avatar_upload" -> Triple(pricing.itemAvatar, "Avatar Upload", false)
+        else -> throw IllegalArgumentException("Unknown item")
+      }
+
+    var newDep = user.wallets.deposit
+    var newWin = user.wallets.winning
+    var newBonus = user.wallets.bonus
+    var rem = price.toDouble()
+
+    val patchFields = mutableMapOf<String, Any?>()
+    val mask = mutableListOf<String>()
+
+    if (isVip) {
+      if (newDep + newWin < price) {
+        throw IllegalStateException("Insufficient Wallet Balance!")
+      }
+      if (newDep >= rem) {
+        newDep -= rem
+        rem = 0.0
+      } else {
+        rem -= newDep
+        newDep = 0.0
+      }
+      if (rem > 0) newWin -= rem
+
+      patchFields["wallets.deposit"] = newDep
+      patchFields["wallets.winning"] = newWin
+      mask.add("wallets.deposit")
+      mask.add("wallets.winning")
+
+      val days = if (itemKey == "vip_weekly") 7 else 30
+      val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, days) }
+      patchFields["vipExpiry"] = FirestoreRestClient.formatIsoUtc(cal.timeInMillis)
+      mask.add("vipExpiry")
+    } else {
+      if (newBonus + newDep + newWin < price) {
+        throw IllegalStateException("Insufficient Wallet Balance!")
+      }
+      if (newBonus >= rem) {
+        newBonus -= rem
+        rem = 0.0
+      } else {
+        rem -= newBonus
+        newBonus = 0.0
+      }
+      if (rem > 0) {
+        if (newDep >= rem) {
+          newDep -= rem
+          rem = 0.0
+        } else {
+          rem -= newDep
+          newDep = 0.0
+        }
+      }
+      if (rem > 0) newWin -= rem
+
+      patchFields["wallets.bonus"] = newBonus
+      patchFields["wallets.deposit"] = newDep
+      patchFields["wallets.winning"] = newWin
+      mask.add("wallets.bonus")
+      mask.add("wallets.deposit")
+      mask.add("wallets.winning")
+
+      val cal = Calendar.getInstance().apply { add(Calendar.MONTH, 1) }
+      val expiryIso = FirestoreRestClient.formatIsoUtc(cal.timeInMillis)
+      val updatedItems = (user.purchasedItems + itemKey).distinct()
+      val updatedExpiries = user.purchasedItemExpiries + (itemKey to expiryIso)
+      patchFields["purchasedItems"] = updatedItems
+      patchFields["purchasedItemExpiries"] = updatedExpiries
+      mask.add("purchasedItems")
+      mask.add("purchasedItemExpiries")
+    }
+
+    rest.patchDocument("users/${session.uid}", patchFields, mask, session.idToken)
+    rest.createDocument(
+      "transactions",
+      mapOf(
+        "userId" to session.uid,
+        "type" to "Store Purchase",
+        "desc" to "Purchased $name",
+        "amount" to price.toDouble(),
+        "status" to "Success",
+        "date" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+    return name
+  }
+
+  suspend fun updateName(newName: String) {
+    val session = requireSession()
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("ffName" to newName.trim()),
+      listOf("ffName"),
+      session.idToken,
+    )
+  }
+
+  suspend fun updateAvatarEmoji(emoji: String) {
+    val session = requireSession()
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("avatar" to emoji),
+      listOf("avatar"),
+      session.idToken,
+    )
+  }
+
+  suspend fun uploadAndSaveAvatar(imageUri: Uri): String {
+    val session = requireSession()
+    val url = rest.uploadImageToImgBb(imageUri)
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("avatar" to url),
+      listOf("avatar"),
+      session.idToken,
+    )
+    return url
+  }
+
+  suspend fun updateNotificationsEnabled(enabled: Boolean) {
+    val session = requireSession()
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("notifOn" to enabled),
+      listOf("notifOn"),
+      session.idToken,
+    )
+  }
+
+  suspend fun changePasswordWithFee(newPassword: String, user: UserProfile) {
+    val session = requireSession()
+    if (user.wallets.deposit + user.wallets.winning < 10.0) {
+      throw IllegalStateException("Insufficient balance for ₹10 fee")
+    }
+    val updatedSession =
+      rest.updatePassword(session.idToken, session.email, newPassword, session.refreshToken)
+    cachedSession = updatedSession
+    sessionStore.saveSession(updatedSession)
+
+    var newDep = user.wallets.deposit
+    var newWin = user.wallets.winning
+    var rem = 10.0
+    if (newDep >= rem) {
+      newDep -= rem
+    } else {
+      rem -= newDep
+      newDep = 0.0
+      newWin -= rem
+    }
+    rest.patchDocument(
+      "users/${updatedSession.uid}",
+      mapOf("wallets.deposit" to newDep, "wallets.winning" to newWin),
+      listOf("wallets.deposit", "wallets.winning"),
+      updatedSession.idToken,
+    )
+    rest.createDocument(
+      "transactions",
+      mapOf(
+        "userId" to updatedSession.uid,
+        "type" to "Password Change Fee",
+        "desc" to "Security update",
+        "amount" to 10.0,
+        "status" to "Success",
+        "date" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = updatedSession.idToken,
+    )
+  }
+
+  suspend fun claimLevelBonus(completedLevel: Int, currentClaimed: List<Int>): Int {
+    val session = requireSession()
+    val reward = completedLevel * 5
+    val updated = (currentClaimed + completedLevel).distinct()
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("claimedLevels" to updated),
+      listOf("claimedLevels"),
+      session.idToken,
+    )
+    rest.incrementFields(
+      "users/${session.uid}",
+      mapOf("wallets.bonus" to reward.toDouble()),
+      session.idToken,
+    )
+    rest.createDocument(
+      "transactions",
+      mapOf(
+        "userId" to session.uid,
+        "type" to "Level Bonus",
+        "desc" to "Reached Level ${completedLevel + 1}",
+        "amount" to reward.toDouble(),
+        "status" to "Success",
+        "date" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+    return reward
+  }
+
+  suspend fun fetchLeaderboard(): List<LeaderboardEntry> {
+    val session = requireSession()
+    val docs =
+      rest.runQuery(
+        collectionId = "users",
+        orderByField = "wallets.winning",
+        descending = true,
+        limit = 10,
+        idToken = session.idToken,
+      )
+    return docs.mapIndexed { idx, d ->
+      val profile = parseUserProfile(d)
+      val vip = isVipActive(profile)
+      val crown = ownsItem(profile, "gold_crown")
+      val tick = ownsItem(profile, "blue_tick")
+      val lvl = (profile.claimedLevels.size * 10) / 10 + 1
+      LeaderboardEntry(
+        rankPosition = idx + 1,
+        uid = profile.uid,
+        ffName = profile.ffName.ifBlank { "Player" },
+        avatar = profile.avatar,
+        winnings = profile.wallets.winning,
+        currentMonthWinnings = profile.currentMonthWinnings,
+        isVip = vip,
+        hasCrown = crown,
+        hasTick = tick,
+        level = lvl,
+      )
+    }
+  }
+
+  suspend fun fetchReferrals(): List<ReferralItem> {
+    val session = requireSession()
+    val docs =
+      runCatching {
+        rest.runQuery("referrals", whereField = "referrerUid", whereValue = session.uid, idToken = session.idToken)
+      }.getOrDefault(emptyList())
+    return docs
+      .map {
+        ReferralItem(
+          id = it.id,
+          refereeName = it.data.str("refereeName"),
+          status = it.data.str("status").ifBlank { "Pending" },
+          timestampMillis = parseMillis(it.data["createdAt"]),
+        )
+      }
+      .sortedByDescending { it.timestampMillis }
+  }
+
+  suspend fun fetchNotifications(
+    user: UserProfile,
+    txns: List<TransactionItem>,
+  ): Pair<List<NotificationItem>, Int> {
+    val session = requireSession()
+    if (!user.notifOn) return emptyList<NotificationItem>() to 0
+
+    val docs =
+      runCatching {
+        rest.runQuery(
+          collectionId = "notifications",
+          orderByField = "createdAt",
+          descending = true,
+          limit = 20,
+          idToken = session.idToken,
+        )
+      }.getOrDefault(emptyList())
+
+    val list = mutableListOf<NotificationItem>()
+    val myName = user.ffName.lowercase(Locale.US)
+    docs.forEach { d ->
+      val target = d.data.str("targetUser").lowercase(Locale.US)
+      if (target == "all" || (myName.isNotBlank() && target == myName)) {
+        list.add(
+          NotificationItem(
+            id = "man_${d.id}",
+            title = d.data.str("title"),
+            body = d.data.str("body"),
+            timestampMillis = parseMillis(d.data["createdAt"]),
+            code = d.data.str("code").takeIf { it.isNotBlank() },
+            category = d.data.str("category").takeIf { it.isNotBlank() },
+            isManual = true,
+          ),
+        )
+      }
+    }
+
+    txns.forEach { tx ->
+      val (title, body) =
+        when (tx.type) {
+          "Deposit" ->
+            when (tx.status) {
+              "Approved" -> "Deposit Successful" to "₹${tx.amount.toInt()} has been added to your wallet."
+              "Rejected" ->
+                "Deposit Failed" to
+                  "₹${tx.amount.toInt()} deposit was rejected. ${if (tx.rejectReason.isNotBlank()) "Reason: ${tx.rejectReason}" else ""}"
+              "Pending" -> "Deposit Pending" to "Your deposit of ₹${tx.amount.toInt()} is under review."
+              else -> "" to ""
+            }
+          "Withdraw" ->
+            when (tx.status) {
+              "Approved" -> "Withdrawal Successful" to "₹${tx.amount.toInt()} has been sent to your account."
+              "Rejected" ->
+                "Withdrawal Rejected (Refunded)" to
+                  "₹${tx.amount.toInt()} refunded to winning wallet. ${if (tx.rejectReason.isNotBlank()) "Reason: ${tx.rejectReason}" else ""}"
+              "Pending" -> "Withdrawal Pending" to "Your withdrawal request of ₹${tx.amount.toInt()} is being processed."
+              else -> "" to ""
+            }
+          "Match Entry" -> "Match Joined" to "Entry fee of ₹${tx.amount.toInt()} deducted for joining the match. Good luck!"
+          "Signup Bonus" -> "Welcome Bonus" to "₹${tx.amount.toInt()} signup bonus added to your wallet!"
+          "Referral Bonus" -> "Referral Reward" to "₹${tx.amount.toInt()} bonus credited for your successful referral!"
+          "Redeem Code" -> "Gift Redeemed" to "₹${tx.amount.toInt()} added to your bonus wallet from promo code."
+          "Refund" -> "Match Refund" to "₹${tx.amount.toInt()} refunded to your wallet."
+          "Admin Add" -> "Wallet Credited" to "₹${tx.amount.toInt()} added to your wallet."
+          "Penalty" -> "Wallet Penalty" to "₹${tx.amount.toInt()} deducted from your wallet by Admin."
+          else -> "" to ""
+        }
+      if (title.isNotBlank()) {
+        list.add(
+          NotificationItem(
+            id = "tx_${tx.id}",
+            title = title,
+            body = body.trim(),
+            timestampMillis = tx.timestampMillis,
+            isManual = false,
+          ),
+        )
+      }
+    }
+
+    val sorted = list.sortedByDescending { it.timestampMillis }
+    val lastView = sessionStore.getLastNotifView()
+    val unread = sorted.count { it.timestampMillis > lastView }
+    return sorted to unread
+  }
+
+  suspend fun markNotificationsRead() {
+    sessionStore.setLastNotifView(System.currentTimeMillis())
+  }
+
+  suspend fun fetchMatchChat(matchId: String): List<ChatMessage> {
+    val session = requireSession()
+    val docs =
+      runCatching {
+        rest.runQuery(
+          collectionId = "chat",
+          parentDocPath = "tournaments/$matchId",
+          orderByField = "timestamp",
+          descending = false,
+          limit = 100,
+          idToken = session.idToken,
+        )
+      }.getOrDefault(emptyList())
+
+    return docs.map { d ->
+      ChatMessage(
+        id = d.id,
+        uid = d.data.str("uid"),
+        senderName = d.data.str("name").ifBlank { "Player" },
+        senderType = "user",
+        text = d.data.str("text"),
+        avatar = d.data.str("avatar").ifBlank { "👦" },
+        isVip = d.data.bool("vip"),
+        hasCrown = d.data.bool("crown"),
+        hasTick = d.data.bool("tick"),
+        level = d.data.int("level", 1),
+        rank = d.data.str("rank").ifBlank { "Bronze" },
+        timestampMillis = parseMillis(d.data["timestamp"]),
+      )
+    }
+  }
+
+  suspend fun sendMatchChat(
+    matchId: String,
+    text: String,
+    user: UserProfile,
+    allTournaments: List<Tournament>,
+  ) {
+    val session = requireSession()
+    val played = allTournaments.count { t -> t.joinedUsers.any { it.userDocId == user.uid } }
+    val level = (played / 10) + 1
+    val rank = getRankTier(user.currentMonthWinnings).name
+    rest.createDocument(
+      "tournaments/$matchId/chat",
+      mapOf(
+        "uid" to session.uid,
+        "name" to user.ffName.ifBlank { "Player" },
+        "text" to text.trim(),
+        "avatar" to user.avatar.ifBlank { "👦" },
+        "vip" to isVipActive(user),
+        "crown" to ownsItem(user, "gold_crown"),
+        "tick" to ownsItem(user, "blue_tick"),
+        "level" to level,
+        "rank" to rank,
+        "timestamp" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+  }
+
+  suspend fun fetchGlobalChat(): List<ChatMessage> {
+    val session = requireSession()
+    val docs =
+      runCatching {
+        rest.runQuery(
+          collectionId = "global_chat",
+          orderByField = "timestamp",
+          descending = false,
+          limit = 100,
+          idToken = session.idToken,
+        )
+      }.getOrDefault(emptyList())
+
+    return docs.map { d ->
+      ChatMessage(
+        id = d.id,
+        uid = d.data.str("uid"),
+        senderName = d.data.str("senderName").ifBlank { "User" },
+        senderType = d.data.str("senderType").ifBlank { "user" },
+        text = d.data.str("text"),
+        avatar = d.data.str("avatar").ifBlank { "👦" },
+        isVip = d.data.bool("isVip"),
+        hasCrown = d.data.bool("hasCrown"),
+        hasTick = d.data.bool("hasTick"),
+        level = d.data.int("level", 1),
+        rank = d.data.str("rank").ifBlank { "Bronze" },
+        timestampMillis = parseMillis(d.data["timestamp"]),
+      )
+    }
+  }
+
+  suspend fun sendGlobalChat(
+    text: String,
+    user: UserProfile,
+    allTournaments: List<Tournament>,
+  ) {
+    val session = requireSession()
+    val played = allTournaments.count { t -> t.joinedUsers.any { it.userDocId == user.uid } }
+    val level = (played / 10) + 1
+    val rank = getRankTier(user.currentMonthWinnings).name
+    rest.createDocument(
+      "global_chat",
+      mapOf(
+        "uid" to session.uid,
+        "senderName" to user.ffName.ifBlank { "Player" },
+        "senderType" to "user",
+        "avatar" to user.avatar.ifBlank { "👦" },
+        "isVip" to isVipActive(user),
+        "hasCrown" to ownsItem(user, "gold_crown"),
+        "hasTick" to ownsItem(user, "blue_tick"),
+        "rank" to rank,
+        "level" to level,
+        "text" to text.trim(),
+        "timestamp" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+  }
+
+  suspend fun fetchDirectMessages(): List<ChatMessage> {
+    val session = requireSession()
+    val docs =
+      runCatching {
+        rest.runQuery(
+          collectionId = "direct_messages",
+          whereField = "uid",
+          whereValue = session.uid,
+          idToken = session.idToken,
+        )
+      }.getOrDefault(emptyList())
+
+    return docs
+      .map { d ->
+        ChatMessage(
+          id = d.id,
+          uid = d.data.str("uid"),
+          senderName = d.data.str("senderName").ifBlank { "Support" },
+          senderType = d.data.str("senderType").ifBlank { "user" },
+          text = d.data.str("text"),
+          timestampMillis = parseMillis(d.data["timestamp"]),
+        )
+      }
+      .sortedBy { it.timestampMillis }
+  }
+
+  suspend fun sendDirectMessage(text: String, user: UserProfile) {
+    val session = requireSession()
+    rest.createDocument(
+      "direct_messages",
+      mapOf(
+        "uid" to session.uid,
+        "userEmail" to user.email,
+        "senderName" to user.ffName.ifBlank { "Player" },
+        "senderType" to "user",
+        "text" to text.trim(),
+        "timestamp" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+  }
+
+  suspend fun checkOrGenerateAirdrop(
+    user: UserProfile,
+    pricing: PricingConfig,
+  ): Pair<AirdropOffer?, Boolean> {
+    val session = requireSession()
+    val existing = user.activeAirdrop
+    if (existing != null) {
+      val expiresMs = parseMillis(existing.expiresAtIso)
+      if (System.currentTimeMillis() < expiresMs) {
+        val statusDoc =
+          runCatching {
+            rest.runQuery(
+              collectionId = "airdrops",
+              whereField = "userId",
+              whereValue = session.uid,
+              whereField2 = "offerType",
+              whereValue2 = existing.type,
+              orderByField = "createdAt",
+              descending = true,
+              limit = 1,
+              idToken = session.idToken,
+            ).firstOrNull()
+          }.getOrNull()
+        val adStatus = statusDoc?.data?.str("status")
+        if (adStatus == "Pending") return null to false
+        if (adStatus == "Success") {
+          val nowIso = FirestoreRestClient.formatIsoUtc(System.currentTimeMillis())
+          rest.patchDocument(
+            "users/${session.uid}",
+            mapOf("lastAirdropClaimed" to nowIso),
+            listOf("activeAirdrop", "lastAirdropClaimed"),
+            session.idToken,
+          )
+          return null to false
+        }
+        return existing to false
+      } else {
+        runCatching {
+          rest.patchDocument(
+            "users/${session.uid}",
+            emptyMap(),
+            listOf("activeAirdrop"),
+            session.idToken,
+          )
+        }
+      }
+    }
+
+    val lastClaimedMs = user.lastAirdropClaimedIso?.let { parseMillis(it) } ?: 0L
+    val sevenDaysMs = 7L * 24L * 60L * 60L * 1000L
+    if (lastClaimedMs > 0L && (System.currentTimeMillis() - lastClaimedMs) <= sevenDaysMs) {
+      return null to false
+    }
+
+    val rand = Random.nextDouble(100.0)
+    var offerType = ""
+    var title = ""
+    var desc = ""
+    var price = 0
+    var requirePay = false
+
+    when {
+      rand < 20.0 -> {
+        offerType = "Deposit30"
+        title = "Deposit Offer"
+        desc = "Pay ₹30 and get ₹35 in Wallet!"
+        price = 30
+        requirePay = true
+      }
+      rand < 30.0 -> {
+        offerType = "Deposit50"
+        title = "Mega Deposit Offer"
+        desc = "Pay ₹50 and get ₹60 in Wallet!"
+        price = 50
+        requirePay = true
+      }
+      rand < 60.0 -> {
+        val candidates = mutableListOf<Triple<String, String, Int>>()
+        if (!ownsItem(user, "gold_crown")) {
+          candidates.add(Triple("CrownDiscount", "Exclusive Crown (30% Off)", pricing.itemCrown))
+        }
+        if (!ownsItem(user, "blue_tick")) {
+          candidates.add(Triple("TickDiscount", "Verified Tick (30% Off)", pricing.itemTick))
+        }
+        if (!ownsItem(user, "avatar_upload")) {
+          candidates.add(Triple("AvatarDiscount", "Custom Avatar Unlock (30% Off)", pricing.itemAvatar))
+        }
+        if (candidates.isNotEmpty()) {
+          val sel = candidates[Random.nextInt(candidates.size)]
+          val discounted = floor(sel.third * 0.7).toInt()
+          offerType = sel.first
+          title = sel.second
+          desc = "Get 1 Month access for just ₹$discounted"
+          price = discounted
+          requirePay = true
+        } else {
+          offerType = "FreeBonus"
+          title = "Lucky Bonus"
+          desc = "Claim ₹2 Free Bonus directly to wallet!"
+        }
+      }
+      rand < 80.0 -> {
+        offerType = "FreeBonus"
+        title = "Lucky Bonus"
+        desc = "Claim ₹2 Free Bonus directly to wallet!"
+      }
+      else -> {
+        offerType = "TryNext"
+        title = "Empty Drop"
+        desc = "Better luck next time. Check again later."
+      }
+    }
+
+    val expiryIso =
+      FirestoreRestClient.formatIsoUtc(System.currentTimeMillis() + (3L * 24L * 60L * 60L * 1000L))
+    val drop =
+      AirdropOffer(
+        type = offerType,
+        title = title,
+        desc = desc,
+        price = price,
+        requirePay = requirePay,
+        expiresAtIso = expiryIso,
+      )
+    val dropMap =
+      mapOf(
+        "type" to offerType,
+        "title" to title,
+        "desc" to desc,
+        "price" to price,
+        "requirePay" to requirePay,
+        "expiresAt" to expiryIso,
+      )
+    rest.patchDocument(
+      "users/${session.uid}",
+      mapOf("activeAirdrop" to dropMap),
+      listOf("activeAirdrop"),
+      session.idToken,
+    )
+    return drop to true
+  }
+
+  suspend fun claimOrSubmitAirdrop(
+    drop: AirdropOffer,
+    utr: String,
+    screenshotUri: Uri?,
+    userEmail: String,
+  ): String {
+    val session = requireSession()
+    val nowIso = FirestoreRestClient.formatIsoUtc(System.currentTimeMillis())
+    if (drop.price <= 0 && drop.type == "FreeBonus") {
+      rest.incrementFields(
+        "users/${session.uid}",
+        mapOf("wallets.bonus" to 2.0),
+        session.idToken,
+      )
+      rest.patchDocument(
+        "users/${session.uid}",
+        mapOf("lastAirdropClaimed" to nowIso),
+        listOf("activeAirdrop", "lastAirdropClaimed"),
+        session.idToken,
+      )
+      rest.createDocument(
+        "transactions",
+        mapOf(
+          "userId" to session.uid,
+          "type" to "Airdrop",
+          "desc" to "Lucky Free Bonus",
+          "amount" to 2.0,
+          "status" to "Success",
+          "date" to FirestoreRestClient.nowTimestamp(),
+        ),
+        idToken = session.idToken,
+      )
+      return "₹2 Bonus Added!"
+    }
+    if (drop.type == "TryNext") {
+      rest.patchDocument(
+        "users/${session.uid}",
+        mapOf("lastAirdropClaimed" to nowIso),
+        listOf("activeAirdrop", "lastAirdropClaimed"),
+        session.idToken,
+      )
+      return "Drop dismissed."
+    }
+
+    var proof = utr.trim()
+    var proofType = "UTR"
+    if (screenshotUri != null) {
+      proof = rest.uploadImageToImgBb(screenshotUri)
+      proofType = "Screenshot"
+    }
+    rest.createDocument(
+      "airdrops",
+      mapOf(
+        "userId" to session.uid,
+        "userEmail" to userEmail,
+        "offerType" to drop.type,
+        "amountPaid" to drop.price,
+        "utr" to proof,
+        "proofType" to proofType,
+        "status" to "Pending",
+        "createdAt" to FirestoreRestClient.nowTimestamp(),
+      ),
+      idToken = session.idToken,
+    )
+    return "Airdrop Request Sent to Admin!"
+  }
+
+  private fun parseUserProfile(doc: FirestoreDoc): UserProfile {
+    val walletsMap = doc.data["wallets"] as? Map<*, *>
+    val wallets =
+      WalletBalances(
+        winning = walletsMap?.get("winning").toDoubleOrZero(),
+        deposit = walletsMap?.get("deposit").toDoubleOrZero(),
+        bonus = walletsMap?.get("bonus").toDoubleOrZero(),
+      )
+    val purchasedItems =
+      (doc.data["purchasedItems"] as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+    val expiriesRaw = doc.data["purchasedItemExpiries"] as? Map<*, *>
+    val expiries =
+      expiriesRaw
+        ?.entries
+        ?.mapNotNull { (k, v) ->
+          val iso = anyToIsoString(v)
+          if (k is String && iso.isNotBlank()) k to iso else null
+        }
+        ?.toMap()
+        .orEmpty()
+    val claimedLevels =
+      (doc.data["claimedLevels"] as? List<*>)
+        ?.mapNotNull { (it as? Number)?.toInt() }
+        .orEmpty()
+    val adMap = doc.data["activeAirdrop"] as? Map<*, *>
+    val activeAirdrop =
+      adMap?.let {
+        AirdropOffer(
+          type = it["type"] as? String ?: "",
+          title = it["title"] as? String ?: "",
+          desc = it["desc"] as? String ?: "",
+          price = (it["price"] as? Number)?.toInt() ?: 0,
+          requirePay = it["requirePay"] as? Boolean ?: false,
+          expiresAtIso = anyToIsoString(it["expiresAt"]),
+        )
+      }
+
+    return UserProfile(
+      uid = doc.id,
+      ffName = doc.data.str("ffName"),
+      email = doc.data.str("email"),
+      wallets = wallets,
+      purchasedItems = purchasedItems,
+      purchasedItemExpiries = expiries,
+      vipExpiryIso = anyToIsoString(doc.data["vipExpiry"]).takeIf { it.isNotBlank() },
+      status = doc.data.str("status").ifBlank { "Active" },
+      myReferralCode = doc.data.str("myReferralCode"),
+      avatar = doc.data.str("avatar").ifBlank { "👦" },
+      notifOn = doc.data["notifOn"] as? Boolean ?: true,
+      lastRankMonth = doc.data.int("lastRankMonth", Calendar.getInstance().get(Calendar.MONTH)),
+      currentMonthWinnings = doc.data.dbl("currentMonthWinnings"),
+      claimedLevels = claimedLevels,
+      activeAirdrop = activeAirdrop,
+      lastAirdropClaimedIso = anyToIsoString(doc.data["lastAirdropClaimed"]).takeIf { it.isNotBlank() },
+    )
+  }
+
+  private fun parseTournament(doc: FirestoreDoc): Tournament {
+    val joinedRaw = (doc.data["joinedUsers"] as? List<*>)?.filterIsInstance<Map<*, *>>().orEmpty()
+    val joinedPlayers =
+      joinedRaw.map { m ->
+        JoinedPlayer(
+          userDocId = m["userDocId"] as? String ?: "",
+          ffName = m["ffName"] as? String ?: "",
+          ffUid = m["ffUid"] as? String ?: "",
+          slot = (m["slot"] as? Number)?.toInt() ?: 0,
+          avatar = (m["avatar"] as? String)?.ifBlank { "👦" } ?: "👦",
+          joinedAtIso = anyToIsoString(m["joinedAt"]),
+          vip = m["vip"] as? Boolean ?: false,
+          crown = m["crown"] as? Boolean ?: false,
+          tick = m["tick"] as? Boolean ?: false,
+          level = (m["level"] as? Number)?.toInt() ?: 1,
+          rank = m["rank"] as? String ?: "Bronze",
+        )
+      }
+    return Tournament(
+      id = doc.id,
+      name = doc.data.str("name"),
+      serial = doc.data["serial"]?.toString()?.takeIf { it.isNotBlank() },
+      category = doc.data.str("category"),
+      type = doc.data.str("type"),
+      map = doc.data.str("map"),
+      timeRaw = (doc.data["time"] as? TimestampValue)?.isoUtc ?: doc.data.str("time"),
+      fee = doc.data.int("fee", 0),
+      pool = doc.data.int("pool", 0),
+      perKill = doc.data.int("perKill", 0),
+      max = doc.data.int("max", 0),
+      status = doc.data.str("status").ifBlank { "Upcoming" },
+      banner = doc.data.str("banner"),
+      rules = doc.data.str("rules"),
+      publishRoom = doc.data.bool("publishRoom"),
+      roomId = doc.data.str("roomId"),
+      roomPass = doc.data.str("roomPass"),
+      isVipOnly = doc.data.bool("isVipOnly"),
+      joinedUsers = joinedPlayers,
+    )
+  }
+
+  companion object {
+    fun isVipActive(user: UserProfile?): Boolean {
+      val iso = user?.vipExpiryIso ?: return false
+      val ms = parseMillis(iso)
+      return ms > System.currentTimeMillis()
+    }
+
+    fun ownsItem(user: UserProfile?, itemKey: String): Boolean {
+      if (user == null || !user.purchasedItems.contains(itemKey)) return false
+      val expIso = user.purchasedItemExpiries[itemKey] ?: return true
+      val expMs = parseMillis(expIso)
+      return expMs == 0L || System.currentTimeMillis() < expMs
+    }
+
+    fun getRankTier(monthlyWinnings: Double): RankTier {
+      return when {
+        monthlyWinnings >= 2000 ->
+          RankTier("Heroic", "https://static.wikia.nocookie.net/freefire/images/f/f6/Heroic.png")
+        monthlyWinnings >= 1000 ->
+          RankTier("Diamond", "https://static.wikia.nocookie.net/freefire/images/6/6d/Diamond_I.png")
+        monthlyWinnings >= 500 ->
+          RankTier("Platinum", "https://static.wikia.nocookie.net/freefire/images/c/c5/Platinum_I.png")
+        monthlyWinnings >= 200 ->
+          RankTier("Gold", "https://static.wikia.nocookie.net/freefire/images/e/ea/Gold_I.png")
+        monthlyWinnings >= 100 ->
+          RankTier("Silver", "https://static.wikia.nocookie.net/freefire/images/1/10/Silver_I.png")
+        else ->
+          RankTier("Bronze", "https://static.wikia.nocookie.net/freefire/images/b/b2/Bronze_I.png")
+      }
+    }
+
+    fun parseMillis(value: Any?): Long {
+      return when (value) {
+        is TimestampValue -> parseIsoMillis(value.isoUtc)
+        is Number -> {
+          val v = value.toLong()
+          if (v in 1L..99_999_999_999L) v * 1000L else v
+        }
+        is String -> {
+          value.toLongOrNull()?.let { num ->
+            return if (num in 1L..99_999_999_999L) num * 1000L else num
+          }
+          parseIsoMillis(value)
+        }
+        else -> 0L
+      }
+    }
+
+    private fun parseIsoMillis(raw: String): Long {
+      if (raw.isBlank()) return 0L
+      val patterns =
+        listOf(
+          "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'" to true,
+          "yyyy-MM-dd'T'HH:mm:ss'Z'" to true,
+          "yyyy-MM-dd'T'HH:mm:ssXXX" to false,
+          "yyyy-MM-dd'T'HH:mm:ss.SSSXXX" to false,
+          "yyyy-MM-dd'T'HH:mm:ss" to false,
+          "yyyy-MM-dd'T'HH:mm" to false,
+          "yyyy-MM-dd HH:mm:ss" to false,
+          "yyyy-MM-dd HH:mm" to false,
+        )
+      for ((pattern, isUtc) in patterns) {
+        try {
+          val sdf = SimpleDateFormat(pattern, Locale.US)
+          if (isUtc) sdf.timeZone = TimeZone.getTimeZone("UTC")
+          val parsed = sdf.parse(raw)
+          if (parsed != null) return parsed.time
+        } catch (_: Exception) {
+        }
+      }
+      return 0L
+    }
+
+    fun formatDisplayDate(millis: Long): String {
+      if (millis <= 0L) return ""
+      val sdf = SimpleDateFormat("MMM d, hh:mm a", Locale.getDefault())
+      return sdf.format(Date(millis))
+    }
+  }
+}
+
+private fun anyToIsoString(value: Any?): String =
+  when (value) {
+    is String -> value
+    is TimestampValue -> value.isoUtc
+    is Number -> {
+      val v = value.toLong()
+      val ms = if (v in 1L..99_999_999_999L) v * 1000L else v
+      if (ms > 0L) FirestoreRestClient.formatIsoUtc(ms) else ""
+    }
+    else -> ""
+  }
+
+private fun Map<String, Any?>.str(key: String): String = (this[key] as? String) ?: ""
+
+private fun Map<String, Any?>.int(key: String, default: Int = 0): Int =
+  (this[key] as? Number)?.toInt() ?: (this[key] as? String)?.toIntOrNull() ?: default
+
+private fun Map<String, Any?>.dbl(key: String, default: Double = 0.0): Double =
+  (this[key] as? Number)?.toDouble() ?: (this[key] as? String)?.toDoubleOrNull() ?: default
+
+private fun Any?.toDoubleOrZero(): Double =
+  (this as? Number)?.toDouble() ?: (this as? String)?.toDoubleOrNull() ?: 0.0
+
+private fun Map<String, Any?>.bool(key: String, default: Boolean = false): Boolean =
+  (this[key] as? Boolean) ?: default
